@@ -1,0 +1,61 @@
+{
+  "name": "weegloo-realtime",
+  "version": "0.1.0",
+  "description": "Weegloo Realtime SDK for browser and Node apps - connect to a Weegloo Realtime with a member or SpaceAccessToken, join channels, send messages and follow presence.",
+  "keywords": [
+    "weegloo",
+    "weegloo-sdk",
+    "realtime",
+    "websocket",
+    "chat",
+    "multiplayer"
+  ],
+  "license": "MIT",
+  "author": "Weegloo",
+  "homepage": "https://weegloo.com",
+  "type": "module",
+  "main": "dist/weegloo-realtime.cjs",
+  "module": "dist/weegloo-realtime.mjs",
+  "types": "dist/index.d.ts",
+  "unpkg": "dist/weegloo-realtime.min.js",
+  "jsdelivr": "dist/weegloo-realtime.min.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/weegloo-realtime.mjs",
+      "require": "./dist/weegloo-realtime.cjs"
+    },
+    "./min": "./dist/weegloo-realtime.min.js",
+    "./manifest": "./dist/manifest.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "npm run typecheck && node scripts/build.mjs",
+    "test": "vitest run --config vitest.config.ts",
+    "test:e2e": "vitest run --config vitest.e2e.config.ts",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "^3.1.3",
+    "centrifuge": "^5.8.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.4",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
+    "ws": "^8.23.1",
+    "protobufjs": "^7.6.6"
+  }
+}

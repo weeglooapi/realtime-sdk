@@ -1,0 +1,450 @@
+import type { Centrifuge, ClientInfo, PublicationContext, Subscription, SubscribedContext, SubscriptionErrorContext } from 'centrifuge/build/protobuf';
+
+import type { PayloadCodec } from './codec';
+import { Emitter } from './emitter';
+import { RealtimeError } from './errors';
+import { sendMessage, type ResultWatch, type SendOptions, type SendResult } from './sender';
+import type { AccessData } from './subscription-tokens';
+
+/** Where a channel stands. `unsubscribed` is final: subscribe again for a new channel object. */
+export type ChannelState = 'subscribing' | 'subscribed' | 'unsubscribed';
+
+/** A connection in a channel. */
+export interface Member {
+  userId: string;
+  clientId: string;
+}
+
+/** How many are in a channel. */
+export interface PresenceStats {
+  /** Connections. */
+  clients: number;
+  /** Distinct users. */
+  users: number;
+}
+
+/** When a `state` event comes. */
+export interface StateContext {
+  channel: string;
+  /** False for the first state of the subscription; true when it replaces a state the app built before. */
+  resubscribed: boolean;
+}
+
+/** Where a message came from. */
+export interface MessageContext {
+  channel: string;
+  /** Position in the channel's stream, in namespaces with recovery. */
+  offset?: number;
+  /** The id of the sent message this answers: every broadcast of an immediate-mode message, and tick results the handler tied to one. */
+  messageId?: string;
+}
+
+/** Why a channel ended. */
+export interface UnsubscribedContext {
+  channel: string;
+  /**
+   * 0: `unsubscribe()`. 1: no subscription token (see `error`). 403: the channel refused the subscription (`reason`, such as
+   * `forbidden`, `kicked`, `full`). 2000: the server removed the connection from the channel. Others: the gateway's codes.
+   */
+  code: number;
+  reason: string;
+  /** Details when the SDK knows more than the code. */
+  error?: RealtimeError;
+}
+
+/** Events of a channel. */
+export interface ChannelEvents {
+  /** The data the channel's handler gives a new subscriber, such as the current state. Replace what the app built with it. */
+  state: (data: unknown, context: StateContext) => void;
+  /** A message of the channel, live or recovered after a reconnect, in order. */
+  message: (data: unknown, context: MessageContext) => void;
+  /** A connection joined (namespaces with Visible presence, subscribed with `presence: true`). */
+  join: (member: Member) => void;
+  /** A connection left. */
+  leave: (member: Member) => void;
+  /** The subscription is being made again, such as after a reconnect. */
+  subscribing: (context: { channel: string; code: number; reason: string }) => void;
+  /** The subscription is in place. `recovered`: every missed message comes next as `message` events. */
+  subscribed: (context: { channel: string; recovered: boolean }) => void;
+  /** The channel ended for good. */
+  unsubscribed: (context: UnsubscribedContext) => void;
+  /** A problem the SDK is working around, such as a retry. */
+  error: (error: RealtimeError) => void;
+}
+
+/** How to subscribe to a channel. */
+export interface SubscribeOptions {
+  /** Sent to the channel's handler with the subscription (MessagePack, at most 4 KiB). The handler may refuse on it. */
+  data?: unknown;
+  /** Receive `join` and `leave` events. Only namespaces with Visible presence send them. */
+  presence?: boolean;
+  /** The namespace uses the Token policy: get a subscription token from Weegloo first. `data` goes to the namespace's access Script. */
+  subscriptionToken?: boolean | { data?: AccessData };
+}
+
+/** What a channel needs from the client that holds it. @internal */
+export interface ChannelHost {
+  readonly codec: PayloadCodec;
+  readonly timeout: number;
+  isDisconnected(): boolean;
+  centrifuge(): Centrifuge | undefined;
+  subscriptionToken(channel: RealtimeChannel, data: AccessData | undefined): Promise<string>;
+  release(channel: RealtimeChannel): void;
+}
+
+/** How a client-side channel subscribes. @internal */
+export interface ChannelSubscription {
+  data: Uint8Array | undefined;
+  presence: boolean;
+  token: { data: AccessData | undefined } | undefined;
+}
+
+interface StateWaiter {
+  resolve: () => void;
+  reject: (error: RealtimeError) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+/** The answer a sent message got, once its publication came. */
+interface ResultSlot {
+  answer?: { data: unknown };
+  notify?: () => void;
+}
+
+const SERVER_UNSUBSCRIBE_CODE = 2000;
+const UNAUTHORIZED_CODE = 1;
+const MESSAGE_ID_TAG = 'mid';
+
+/** A channel the client is in: by its own subscription, or by the server's. */
+export class RealtimeChannel extends Emitter<ChannelEvents> {
+  /** The channel name, `prefix:name`. */
+  readonly name: string;
+  /** True when the server put the connection in the channel; only the server can take it out. */
+  readonly serverSide: boolean;
+  /** @internal */
+  readonly engineChannel: string;
+  private currentState: ChannelState = 'subscribing';
+  private stateGiven = false;
+  private subscription: Subscription | undefined;
+  private tokenRefusal: RealtimeError | undefined;
+  private readonly waiters = new Set<StateWaiter>();
+  private readonly results = new Map<string, ResultSlot>();
+
+  /** @internal */
+  constructor(
+    private readonly host: ChannelHost,
+    name: string,
+    engineChannel: string,
+    private readonly options: ChannelSubscription | undefined,
+  ) {
+    super();
+    this.name = name;
+    this.engineChannel = engineChannel;
+    this.serverSide = options === undefined;
+  }
+
+  /** Where the channel stands. */
+  get state(): ChannelState {
+    return this.currentState;
+  }
+
+  /** Sends a message to the channel's handler, waiting for the subscription first. */
+  send(data: unknown, options?: SendOptions): Promise<SendResult> {
+    return sendMessage(
+      {
+        engineChannel: this.engineChannel,
+        whenSubscribed: () => this.whenSubscribed(),
+        rpc: (request) => this.rpc(request),
+        watchResult: (messageId) => this.watchResult(messageId),
+      },
+      this.host.codec,
+      data,
+      options,
+    );
+  }
+
+  /** Who is in the channel (namespaces with Visible presence). */
+  async presence(): Promise<Member[]> {
+    const result = await this.call(() => this.subscription?.presence() ?? this.requireCentrifuge().presence(this.engineChannel));
+    return Object.values(result.clients).map(memberOf);
+  }
+
+  /** How many are in the channel (namespaces with Visible or Hidden presence). */
+  async presenceStats(): Promise<PresenceStats> {
+    const result = await this.call(() => this.subscription?.presenceStats() ?? this.requireCentrifuge().presenceStats(this.engineChannel));
+    return { clients: result.numClients, users: result.numUsers };
+  }
+
+  /** Leaves the channel. The channel object ends; subscribe again for a new one. */
+  unsubscribe(): void {
+    if (this.serverSide) {
+      throw new RealtimeError('SERVER_SUBSCRIPTION', `the server put this connection in ${this.name}; only the server can take it out`);
+    }
+    if (this.currentState === 'unsubscribed') {
+      return;
+    }
+    const centrifuge = this.host.centrifuge();
+    if (this.subscription && centrifuge) {
+      centrifuge.removeSubscription(this.subscription);
+      return;
+    }
+    this.handleUnsubscribed(0, 'unsubscribe called');
+  }
+
+  /** Creates the client-side subscription on the client and starts it. @internal */
+  attach(centrifuge: Centrifuge): void {
+    if (!this.options || this.subscription || this.currentState === 'unsubscribed') {
+      return;
+    }
+    const tokenOptions = this.options.token;
+    const subscription = centrifuge.newSubscription(this.engineChannel, {
+      data: this.options.data,
+      joinLeave: this.options.presence,
+      getToken: tokenOptions ? () => this.host.subscriptionToken(this, tokenOptions.data) : null,
+    });
+    this.subscription = subscription;
+    this.bind(subscription);
+    subscription.subscribe();
+  }
+
+  /** Keeps why a subscription token was refused, for the unsubscribed event that follows. @internal */
+  recordTokenRefusal(error: RealtimeError): void {
+    this.tokenRefusal = error;
+    this.emit('error', error);
+  }
+
+  /** @internal */
+  handleSubscribing(code: number, reason: string): void {
+    this.setState('subscribing');
+    this.emit('subscribing', { channel: this.name, code, reason });
+  }
+
+  /** Gives the join data as state unless the subscription recovered every missed message. @internal */
+  handleSubscribed(context: Pick<SubscribedContext, 'wasRecovering' | 'recovered' | 'data'>): void {
+    const resubscribed = this.stateGiven;
+    this.setState('subscribed');
+    this.tokenRefusal = undefined;
+    if (!(resubscribed && context.wasRecovering && context.recovered)) {
+      this.stateGiven = true;
+      this.emitDecoded(context.data, (data) => this.emit('state', data, { channel: this.name, resubscribed }));
+    }
+    this.emit('subscribed', { channel: this.name, recovered: context.recovered });
+  }
+
+  /** @internal */
+  handlePublication(context: Pick<PublicationContext, 'data' | 'offset' | 'tags'>): void {
+    const messageContext = messageContextOf(this.name, context);
+    this.emitDecoded(context.data, (data) => {
+      this.answerResult(messageContext.messageId, data);
+      this.emit('message', data, messageContext);
+    });
+  }
+
+  /** @internal */
+  handleJoin(info: ClientInfo): void {
+    this.emit('join', memberOf(info));
+  }
+
+  /** @internal */
+  handleLeave(info: ClientInfo): void {
+    this.emit('leave', memberOf(info));
+  }
+
+  /** Ends the channel for good. @internal */
+  handleUnsubscribed(code: number, reason: string): void {
+    if (this.currentState === 'unsubscribed') {
+      return;
+    }
+    this.setState('unsubscribed');
+    this.removeSubscription();
+    this.host.release(this);
+    const error = code === UNAUTHORIZED_CODE ? this.tokenRefusal : undefined;
+    this.emit('unsubscribed', error ? { channel: this.name, code, reason, error } : { channel: this.name, code, reason });
+  }
+
+  /** Ends a server-side channel the server took the connection out of. @internal */
+  handleServerUnsubscribed(reason = 'unsubscribed by the server'): void {
+    this.handleUnsubscribed(SERVER_UNSUBSCRIBE_CODE, reason);
+  }
+
+  private removeSubscription(): void {
+    if (this.subscription) {
+      this.host.centrifuge()?.removeSubscription(this.subscription);
+    }
+  }
+
+  private bind(subscription: Subscription): void {
+    subscription.on('subscribing', (context) => this.handleSubscribing(context.code, context.reason));
+    subscription.on('subscribed', (context) => this.handleSubscribed(context));
+    subscription.on('publication', (context) => this.handlePublication(context));
+    subscription.on('join', (context) => this.handleJoin(context.info));
+    subscription.on('leave', (context) => this.handleLeave(context.info));
+    subscription.on('unsubscribed', (context) => this.handleUnsubscribed(context.code, context.reason));
+    subscription.on('error', (context) => this.emit('error', subscriptionErrorOf(context)));
+  }
+
+  private whenSubscribed(): Promise<void> {
+    if (this.currentState === 'subscribed') {
+      return Promise.resolve();
+    }
+    if (this.currentState === 'unsubscribed') {
+      return Promise.reject(notSubscribed(this.name));
+    }
+    if (this.host.isDisconnected()) {
+      return Promise.reject(new RealtimeError('DISCONNECTED', 'the client is disconnected: call connect()'));
+    }
+    return new Promise((resolve, reject) => {
+      const waiter: StateWaiter = {
+        resolve,
+        reject,
+        timer: setTimeout(() => {
+          this.waiters.delete(waiter);
+          reject(new RealtimeError('TIMEOUT', `${this.name} did not get subscribed in time`));
+        }, this.host.timeout),
+      };
+      this.waiters.add(waiter);
+    });
+  }
+
+  private setState(state: ChannelState): void {
+    this.currentState = state;
+    if (state === 'subscribing') {
+      return;
+    }
+    for (const waiter of this.waiters) {
+      clearTimeout(waiter.timer);
+      if (state === 'subscribed') {
+        waiter.resolve();
+      } else {
+        waiter.reject(notSubscribed(this.name));
+      }
+    }
+    this.waiters.clear();
+    if (state === 'unsubscribed') {
+      this.stopWaitingForResults();
+    }
+  }
+
+  /** Waits for the publication that answers a sent message, for the tick mode's accepted messages. */
+  private watchResult(messageId: string): ResultWatch {
+    const slot: ResultSlot = {};
+    this.results.set(messageId, slot);
+    return {
+      wait: (timeout) => waitForAnswer(slot, timeout),
+      stop: () => {
+        if (this.results.get(messageId) === slot) {
+          this.results.delete(messageId);
+        }
+      },
+    };
+  }
+
+  private answerResult(messageId: string | undefined, data: unknown): void {
+    const slot = messageId === undefined ? undefined : this.results.get(messageId);
+    if (slot && !slot.answer) {
+      slot.answer = { data };
+      slot.notify?.();
+    }
+  }
+
+  private stopWaitingForResults(): void {
+    for (const slot of this.results.values()) {
+      slot.notify?.();
+    }
+  }
+
+  private async rpc(request: Uint8Array): Promise<Uint8Array> {
+    const result = await this.requireCentrifuge().rpc('send', request);
+    return result.data instanceof Uint8Array ? result.data : new Uint8Array(0);
+  }
+
+  private async call<T>(request: () => Promise<T>): Promise<T> {
+    if (this.currentState === 'unsubscribed') {
+      throw notSubscribed(this.name);
+    }
+    try {
+      return await request();
+    } catch (error) {
+      throw presenceFailureOf(error);
+    }
+  }
+
+  private requireCentrifuge(): Centrifuge {
+    const centrifuge = this.host.centrifuge();
+    if (!centrifuge) {
+      throw new RealtimeError('DISCONNECTED', 'the client has not connected yet: call connect()');
+    }
+    return centrifuge;
+  }
+
+  private emitDecoded(bytes: Uint8Array | undefined, deliver: (data: unknown) => void): void {
+    let data: unknown;
+    try {
+      data = this.host.codec.decode(bytes);
+    } catch (error) {
+      this.emit('error', error as RealtimeError);
+      return;
+    }
+    deliver(data);
+  }
+}
+
+function memberOf(info: ClientInfo): Member {
+  return { userId: info.user, clientId: info.client };
+}
+
+function messageContextOf(channel: string, context: Pick<PublicationContext, 'offset' | 'tags'>): MessageContext {
+  const messageContext: MessageContext = { channel };
+  if (context.offset !== undefined) {
+    messageContext.offset = context.offset;
+  }
+  const messageId = context.tags?.[MESSAGE_ID_TAG];
+  if (messageId) {
+    messageContext.messageId = messageId;
+  }
+  return messageContext;
+}
+
+/** Resolves with the answer once it comes, or with nothing when the time is up or the channel ended. */
+function waitForAnswer(slot: ResultSlot, timeout: number): Promise<{ data: unknown } | undefined> {
+  if (slot.answer) {
+    return Promise.resolve(slot.answer);
+  }
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      slot.notify = undefined;
+      resolve(undefined);
+    }, timeout);
+    slot.notify = () => {
+      clearTimeout(timer);
+      slot.notify = undefined;
+      resolve(slot.answer);
+    };
+  });
+}
+
+function notSubscribed(name: string): RealtimeError {
+  return new RealtimeError('NOT_SUBSCRIBED', `not subscribed to ${name}`);
+}
+
+function subscriptionErrorOf(context: SubscriptionErrorContext): RealtimeError {
+  return new RealtimeError('UNAVAILABLE', `${context.type} failed: ${context.error.message}`, { reason: context.error.message });
+}
+
+function presenceFailureOf(error: unknown): RealtimeError {
+  if (error instanceof RealtimeError) {
+    return error;
+  }
+  const code = typeof error === 'object' && error !== null ? (error as { code?: number }).code : undefined;
+  const message = typeof error === 'object' && error !== null ? String((error as { message?: unknown }).message ?? '') : '';
+  switch (code) {
+    case 1:
+      return new RealtimeError('TIMEOUT', 'no answer in time');
+    case 103:
+      return new RealtimeError('FORBIDDEN', 'the channel does not share its presence: list needs Visible presence, counts need Visible or Hidden', { reason: message || undefined });
+    case 111:
+      return new RealtimeError('RATE_LIMITED', 'the connection asked faster than it may');
+    default:
+      return new RealtimeError('UNAVAILABLE', `presence failed${code === undefined ? '' : ` (${code})`}`, { reason: message || undefined, cause: error });
+  }
+}
