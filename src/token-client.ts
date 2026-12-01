@@ -1,10 +1,14 @@
 import { RealtimeError, type RealtimeErrorCode } from './errors';
 
+const utf8Decoder = new TextDecoder();
+
 /** A token to connect to the Realtime and the address to connect to. */
 export interface ConnectionToken {
   token: string;
   expiresAt: Date;
   endpoint: string;
+  /** The token's subject, which the gateway takes as the connection's user id. */
+  subject: string | undefined;
 }
 
 /** A token that lets the caller into channels of `Token` namespaces. */
@@ -40,10 +44,12 @@ export class TokenClient {
   /** Exchanges the Weegloo token for a connection token. */
   async createConnectionToken(): Promise<ConnectionToken> {
     const body = await this.post('tokens');
+    const token = stringOf(body, 'token');
     return {
-      token: stringOf(body, 'token'),
+      token,
       expiresAt: dateOf(body, 'expiresAt'),
       endpoint: stringOf(body, 'endpoint'),
+      subject: subjectOf(token),
     };
   }
 
@@ -109,6 +115,21 @@ export class TokenClient {
     } finally {
       clearTimeout(timer);
     }
+  }
+}
+
+/** The `sub` claim of a JWT, read without verifying it: the SDK only names the connection with it. */
+function subjectOf(token: string): string | undefined {
+  const payload = token.split('.')[1];
+  if (!payload) {
+    return undefined;
+  }
+  try {
+    const binary = atob(payload.replace(/-/g, '+').replace(/_/g, '/'));
+    const claims = JSON.parse(utf8Decoder.decode(Uint8Array.from(binary, (char) => char.charCodeAt(0)))) as { sub?: unknown };
+    return typeof claims.sub === 'string' ? claims.sub : undefined;
+  } catch {
+    return undefined;
   }
 }
 

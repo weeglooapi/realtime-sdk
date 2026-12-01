@@ -13,29 +13,32 @@ const utf8 = new TextEncoder();
 
 /** How to send one message. */
 export interface SendOptions {
-  /** Makes a resend harmless: the channel processes one id once. Pass your own (at most 128 bytes) to resend across page loads; a UUID is made otherwise. */
+  /**
+   * Makes a resend harmless: the channel processes one id of a user once. A UUID is made unless you pass one (at most 128 bytes),
+   * for example to resend across page loads; it must be unique for the user across tabs and devices.
+   */
   messageId?: string;
   /** How many times to send in all while no answer comes or the channel is busy. Default 3. */
   attempts?: number;
   /**
-   * Tick-mode channels accept a message and answer it with a publication on a later tick. By default the SDK waits for that
-   * publication and sends the message again when none comes. False: resolve with `accepted` at once, as for inputs sent every tick.
+   * Tick-mode channels accept a message and answer it with a publication on a later tick. True: wait for the publication that
+   * carries the message's id, give it as `publication`, and send the message again when none comes in `resultTimeout`. Only for
+   * handlers that answer each message that way (the built-in chat-room and relay do). Default false: resolve with `accepted`.
    */
   waitForResult?: boolean;
-  /** How long to wait for the publication of an accepted message before sending it again, in ms. Default 2000. */
+  /** With `waitForResult`, how long to wait for the publication before sending the message again, in ms. Default 2000. */
   resultTimeout?: number;
 }
 
 /** What the channel did with a message. */
 export interface SendResult {
-  /**
-   * `done`: processed. `duplicate`: this id was already processed or accepted. `accepted`: queued for a tick of a tick-mode channel,
-   * with no answer yet.
-   */
+  /** `done`: processed. `duplicate`: this id was already processed or accepted. `accepted`: queued for a tick of a tick-mode channel. */
   status: 'done' | 'accepted' | 'duplicate';
   messageId: string;
-  /** The channel's answer: the handler's reply in immediate mode, the publication that answered the message in tick mode. */
+  /** The handler's reply to the sender, in immediate mode. */
   reply?: unknown;
+  /** The publication that answered the message, in tick mode with `waitForResult`. It also comes as a `message` event. */
+  publication?: unknown;
 }
 
 /** Waits for the publication that answers a sent message. */
@@ -126,11 +129,20 @@ async function sendOnce(delivery: Delivery): Promise<Attempt> {
 }
 
 async function outcomeOf(reply: ClientSendReply, delivery: Delivery): Promise<Attempt> {
-  if (reply.status !== SendStatus.ACCEPTED || delivery.options.waitForResult === false) {
+  if (delivery.options.waitForResult !== true || !isAnsweredByPublication(reply.status)) {
     return { kind: 'result', result: resultOf(reply, delivery.messageId, delivery.codec) };
   }
-  const answer = await delivery.watch.wait(delivery.options.resultTimeout ?? DEFAULT_RESULT_TIMEOUT_MS);
-  return answer ? { kind: 'result', result: { status: 'done', messageId: delivery.messageId, reply: answer.data } } : { kind: 'unanswered' };
+  const accepted = reply.status === SendStatus.ACCEPTED;
+  const answer = await delivery.watch.wait(accepted ? delivery.options.resultTimeout ?? DEFAULT_RESULT_TIMEOUT_MS : 0);
+  if (answer) {
+    return { kind: 'result', result: { status: 'done', messageId: delivery.messageId, publication: answer.data } };
+  }
+  return accepted ? { kind: 'unanswered' } : { kind: 'result', result: resultOf(reply, delivery.messageId, delivery.codec) };
+}
+
+/** An accepted message, or one accepted before a resend, is answered by a publication rather than by the reply. */
+function isAnsweredByPublication(status: number): boolean {
+  return status === SendStatus.ACCEPTED || status === SendStatus.DUPLICATE;
 }
 
 /** An accepted message still unanswered stays accepted; any other failure is thrown. */

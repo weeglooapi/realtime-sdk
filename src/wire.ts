@@ -33,6 +33,44 @@ export function encodeClientSend(channel: string, messageId: string, data: Uint8
   return concat(fields);
 }
 
+/** A server-side subscription the gateway is about to end, and why (proto `ServerUnsubscribe`). */
+export interface ServerUnsubscribe {
+  /** The engine channel: "<realtime id>:<channel>". */
+  channel: string;
+  reason: string;
+}
+
+/** Reads an asynchronous message from the gateway (proto `ServerMessage`); undefined for a kind this SDK does not know. */
+export function decodeServerMessage(bytes: Uint8Array): ServerUnsubscribe | undefined {
+  const reader = new ProtoReader(bytes);
+  let unsubscribe: ServerUnsubscribe | undefined;
+  while (!reader.done()) {
+    const tag = reader.varint();
+    if (tag === 1 * 8 + WIRE_LENGTH_DELIMITED) {
+      unsubscribe = decodeServerUnsubscribe(reader.bytes());
+    } else {
+      reader.skip(tag % 8);
+    }
+  }
+  return unsubscribe;
+}
+
+function decodeServerUnsubscribe(bytes: Uint8Array): ServerUnsubscribe {
+  const reader = new ProtoReader(bytes);
+  const unsubscribe: ServerUnsubscribe = { channel: '', reason: '' };
+  while (!reader.done()) {
+    const tag = reader.varint();
+    if (tag === 1 * 8 + WIRE_LENGTH_DELIMITED) {
+      unsubscribe.channel = utf8Decoder.decode(reader.bytes());
+    } else if (tag === 2 * 8 + WIRE_LENGTH_DELIMITED) {
+      unsubscribe.reason = utf8Decoder.decode(reader.bytes());
+    } else {
+      reader.skip(tag % 8);
+    }
+  }
+  return unsubscribe;
+}
+
 /** Reads the reply data of the RPC method "send". */
 export function decodeClientSendReply(bytes: Uint8Array): ClientSendReply {
   const reader = new ProtoReader(bytes);
@@ -144,5 +182,5 @@ class ProtoReader {
 }
 
 function malformed(): RealtimeError {
-  return new RealtimeError('DECODE_FAILED', 'the reply to a sent message is not a ClientSendReply');
+  return new RealtimeError('DECODE_FAILED', 'the gateway sent bytes that are not the expected protobuf message');
 }

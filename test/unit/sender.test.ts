@@ -88,20 +88,27 @@ describe('sendMessage', () => {
     await expect(sendMessage(target, codec, 1, { messageId: 'm1' })).resolves.toEqual({ status: 'duplicate', messageId: 'm1' });
   });
 
-  it('waits for the publication that answers an accepted message', async () => {
+  it('gives accepted at once for a tick-mode message by default', async () => {
+    const { target, requests } = targetWith([{ status: ACCEPTED }]);
+
+    await expect(sendMessage(target, codec, 'move', { messageId: 'm1' })).resolves.toEqual({ status: 'accepted', messageId: 'm1' });
+    expect(requests).toHaveLength(1);
+  });
+
+  it('waits for the publication that answers an accepted message when asked', async () => {
     const { target, answer } = targetWith([{ status: ACCEPTED }]);
 
-    const sending = sendMessage(target, codec, 'move', { messageId: 'm1' });
+    const sending = sendMessage(target, codec, 'move', { messageId: 'm1', waitForResult: true });
     await vi.waitFor(() => expect(target.rpc).toHaveBeenCalledTimes(1));
     answer('m1', { moved: true });
 
-    await expect(sending).resolves.toEqual({ status: 'done', messageId: 'm1', reply: { moved: true } });
+    await expect(sending).resolves.toEqual({ status: 'done', messageId: 'm1', publication: { moved: true } });
   });
 
   it('sends an unanswered accepted message again with the same id', async () => {
     const { target, requests } = targetWith([{ status: ACCEPTED }, { status: DUPLICATE }]);
 
-    await expect(sendMessage(target, codec, 'move', { messageId: 'm1', resultTimeout: 10 })).resolves.toEqual({ status: 'duplicate', messageId: 'm1' });
+    await expect(sendMessage(target, codec, 'move', { messageId: 'm1', waitForResult: true, resultTimeout: 10 })).resolves.toEqual({ status: 'duplicate', messageId: 'm1' });
     expect(requests).toHaveLength(2);
     expect([...requests[1]!]).toEqual([...requests[0]!]);
   });
@@ -109,13 +116,24 @@ describe('sendMessage', () => {
   it('stays accepted when every sending was accepted without an answer', async () => {
     const { target } = targetWith([{ status: ACCEPTED }, { status: ACCEPTED }]);
 
-    await expect(sendMessage(target, codec, 'move', { messageId: 'm1', resultTimeout: 10, attempts: 2 })).resolves.toEqual({ status: 'accepted', messageId: 'm1' });
+    await expect(sendMessage(target, codec, 'move', { messageId: 'm1', waitForResult: true, resultTimeout: 10, attempts: 2 })).resolves.toEqual({ status: 'accepted', messageId: 'm1' });
   });
 
-  it('gives accepted at once when the result is not awaited', async () => {
-    const { target } = targetWith([{ status: ACCEPTED }]);
+  it('takes the answer that came while the resend was on its way', async () => {
+    const { target, answer } = targetWith([{ status: ACCEPTED }, { status: DUPLICATE }]);
+    const rpc = target.rpc;
+    let sends = 0;
+    target.rpc = async (request) => {
+      sends += 1;
+      if (sends === 2) answer('m1', 'late');
+      return rpc(request);
+    };
 
-    await expect(sendMessage(target, codec, 'move', { messageId: 'm1', waitForResult: false })).resolves.toEqual({ status: 'accepted', messageId: 'm1' });
+    await expect(sendMessage(target, codec, 'move', { messageId: 'm1', waitForResult: true, resultTimeout: 10 })).resolves.toEqual({
+      status: 'done',
+      messageId: 'm1',
+      publication: 'late',
+    });
   });
 
   it('sends again while the channel is busy, then fails as BUSY', async () => {

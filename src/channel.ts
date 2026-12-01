@@ -7,7 +7,7 @@ import { sendMessage, type ResultWatch, type SendOptions, type SendResult } from
 import type { AccessData } from './subscription-tokens';
 
 /** Where a channel stands. `unsubscribed` is final: subscribe again for a new channel object. */
-export type ChannelState = 'subscribing' | 'subscribed' | 'unsubscribed';
+export type ChannelStatus = 'subscribing' | 'subscribed' | 'unsubscribed';
 
 /** A connection in a channel. */
 export interface Member {
@@ -78,8 +78,11 @@ export interface SubscribeOptions {
   data?: unknown;
   /** Receive `join` and `leave` events. Only namespaces with Visible presence send them. */
   presence?: boolean;
-  /** The namespace uses the Token policy: get a subscription token from Weegloo first. `data` goes to the namespace's access Script. */
-  subscriptionToken?: boolean | { data?: AccessData };
+  /**
+   * The namespace uses the Token policy: get a subscription token from Weegloo first. Its access Script runs then and again at each
+   * token refresh (about every 10 minutes) with `accessData`, so it must give the same answer for the same data.
+   */
+  subscriptionToken?: boolean | { accessData?: AccessData };
 }
 
 /** What a channel needs from the client that holds it. @internal */
@@ -123,7 +126,8 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
   readonly serverSide: boolean;
   /** @internal */
   readonly engineChannel: string;
-  private currentState: ChannelState = 'subscribing';
+  private currentStatus: ChannelStatus = 'subscribing';
+  private lastJoinData: unknown;
   private stateGiven = false;
   private subscription: Subscription | undefined;
   private tokenRefusal: RealtimeError | undefined;
@@ -144,8 +148,13 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
   }
 
   /** Where the channel stands. */
-  get state(): ChannelState {
-    return this.currentState;
+  get status(): ChannelStatus {
+    return this.currentStatus;
+  }
+
+  /** The data of the latest `state` event: what the channel's handler gave on the latest subscription it could not recover. */
+  get joinData(): unknown {
+    return this.lastJoinData;
   }
 
   /** Sends a message to the channel's handler, waiting for the subscription first. */
@@ -180,7 +189,7 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     if (this.serverSide) {
       throw new RealtimeError('SERVER_SUBSCRIPTION', `the server put this connection in ${this.name}; only the server can take it out`);
     }
-    if (this.currentState === 'unsubscribed') {
+    if (this.currentStatus === 'unsubscribed') {
       return;
     }
     const centrifuge = this.host.centrifuge();
@@ -193,7 +202,7 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
 
   /** Creates the client-side subscription on the client and starts it. @internal */
   attach(centrifuge: Centrifuge): void {
-    if (!this.options || this.subscription || this.currentState === 'unsubscribed') {
+    if (!this.options || this.subscription || this.currentStatus === 'unsubscribed') {
       return;
     }
     const tokenOptions = this.options.token;
@@ -215,18 +224,19 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
 
   /** @internal */
   handleSubscribing(code: number, reason: string): void {
-    this.setState('subscribing');
+    this.setStatus('subscribing');
     this.emit('subscribing', { channel: this.name, code, reason });
   }
 
   /** Gives the join data as state unless the subscription recovered every missed message. @internal */
   handleSubscribed(context: Pick<SubscribedContext, 'wasRecovering' | 'recovered' | 'data'>): void {
     const resubscribed = this.stateGiven;
-    this.setState('subscribed');
+    this.setStatus('subscribed');
     this.tokenRefusal = undefined;
     if (!(resubscribed && context.wasRecovering && context.recovered)) {
       this.emitDecoded(context.data, (data) => {
         this.stateGiven = true;
+        this.lastJoinData = data;
         this.emit('state', data, { channel: this.name, resubscribed });
       });
     }
@@ -254,10 +264,10 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
 
   /** Ends the channel for good. @internal */
   handleUnsubscribed(code: number, reason: string): void {
-    if (this.currentState === 'unsubscribed') {
+    if (this.currentStatus === 'unsubscribed') {
       return;
     }
-    this.setState('unsubscribed');
+    this.setStatus('unsubscribed');
     this.removeSubscription();
     this.host.release(this);
     const error = code === UNAUTHORIZED_CODE ? this.tokenRefusal : undefined;
@@ -286,10 +296,10 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
   }
 
   private whenSubscribed(): Promise<void> {
-    if (this.currentState === 'subscribed') {
+    if (this.currentStatus === 'subscribed') {
       return Promise.resolve();
     }
-    if (this.currentState === 'unsubscribed') {
+    if (this.currentStatus === 'unsubscribed') {
       return Promise.reject(notSubscribed(this.name));
     }
     if (this.host.isDisconnected()) {
@@ -308,21 +318,21 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     });
   }
 
-  private setState(state: ChannelState): void {
-    this.currentState = state;
-    if (state === 'subscribing') {
+  private setStatus(status: ChannelStatus): void {
+    this.currentStatus = status;
+    if (status === 'subscribing') {
       return;
     }
     for (const waiter of this.waiters) {
       clearTimeout(waiter.timer);
-      if (state === 'subscribed') {
+      if (status === 'subscribed') {
         waiter.resolve();
       } else {
         waiter.reject(notSubscribed(this.name));
       }
     }
     this.waiters.clear();
-    if (state === 'unsubscribed') {
+    if (status === 'unsubscribed') {
       this.stopWaitingForResults();
     }
   }
@@ -361,7 +371,7 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
   }
 
   private async call<T>(request: () => Promise<T>): Promise<T> {
-    if (this.currentState === 'unsubscribed') {
+    if (this.currentStatus === 'unsubscribed') {
       throw notSubscribed(this.name);
     }
     try {

@@ -35,6 +35,19 @@ describe('SubscriptionTokenBatcher', () => {
     expect(createSubscriptionToken).toHaveBeenCalledWith(['room:b'], { code: 2 });
   });
 
+  it('asks per namespace, so one refused namespace does not fail the others', async () => {
+    const { batcher, createSubscriptionToken } = batcherWith(async (channels) => {
+      if (channels.some((channel) => channel.startsWith('typo:'))) throw new RealtimeError('NOT_FOUND', 'no namespace', { status: 404 });
+      return allowAll(channels);
+    });
+
+    const [room, typo] = await Promise.allSettled([batcher.request('room:a', undefined), batcher.request('typo:a', undefined)]);
+
+    expect(createSubscriptionToken).toHaveBeenCalledTimes(2);
+    expect(room.status).toBe('fulfilled');
+    expect(typo.status === 'rejected' && typo.reason).toBeInstanceOf(UnauthorizedError);
+  });
+
   it('asks at 20 channels without waiting, and names a channel asked twice once', async () => {
     const { batcher, createSubscriptionToken } = batcherWith(allowAll);
     const channels = Array.from({ length: 21 }, (_, i) => `room:${i}`);

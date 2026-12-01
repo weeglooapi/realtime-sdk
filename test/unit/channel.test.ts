@@ -53,7 +53,8 @@ describe('RealtimeChannel — the reconnect rule', () => {
       ['state', { members: 2 }, { channel: 'chat:room', resubscribed: false }],
       ['subscribed', { channel: 'chat:room', recovered: false }],
     ]);
-    expect(channel.state).toBe('subscribed');
+    expect(channel.status).toBe('subscribed');
+    expect(channel.joinData).toEqual({ members: 2 });
   });
 
   it('keeps the state when the resubscription recovered every missed message', () => {
@@ -186,11 +187,11 @@ describe('RealtimeChannel — sending', () => {
     const channel = serverChannel(host);
     channel.handleSubscribed(joined);
 
-    const sending = channel.send('move', { messageId: 'm1' });
+    const sending = channel.send('move', { messageId: 'm1', waitForResult: true });
     await new Promise((resolve) => setTimeout(resolve, 20));
     channel.handlePublication({ data: encode({ moved: true }), tags: { mid: 'm1' } });
 
-    await expect(sending).resolves.toEqual({ status: 'done', messageId: 'm1', reply: { moved: true } });
+    await expect(sending).resolves.toEqual({ status: 'done', messageId: 'm1', publication: { moved: true } });
   });
 
   it('stops waiting for an answer when the channel ends', async () => {
@@ -198,7 +199,7 @@ describe('RealtimeChannel — sending', () => {
     const channel = serverChannel(host);
     channel.handleSubscribed(joined);
 
-    const sending = channel.send('move', { messageId: 'm1', resultTimeout: 60000 });
+    const sending = channel.send('move', { messageId: 'm1', waitForResult: true, resultTimeout: 60000 });
     await new Promise((resolve) => setTimeout(resolve, 20));
     channel.handleServerUnsubscribed();
 

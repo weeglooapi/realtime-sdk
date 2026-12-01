@@ -34,7 +34,7 @@ describe('WeeglooRealtime', () => {
 
     const channel = realtime.subscribe('chat:room', { data: { nick: 'kim' } });
 
-    expect(channel.state).toBe('subscribing');
+    expect(channel.status).toBe('subscribing');
     expect(realtime.channel('chat:room')).toBe(channel);
     expect(realtime.channels()).toEqual([channel]);
     expect(() => realtime.subscribe('chat:room')).toThrowError(expect.objectContaining({ code: 'ALREADY_SUBSCRIBED' }));
@@ -62,7 +62,7 @@ describe('WeeglooRealtime', () => {
 
     await expect(realtime.connect()).rejects.toMatchObject({ code: 'FORBIDDEN', weeglooCode: 'WGL403012' });
 
-    expect(realtime.state).toBe('disconnected');
+    expect(realtime.status).toBe('disconnected');
     expect(events).toEqual([
       ['connecting', { code: 0, reason: 'connect called' }],
       ['disconnected', { code: 1, reason: 'suspended', error: expect.objectContaining({ code: 'FORBIDDEN' }) }],
@@ -95,7 +95,7 @@ describe('WeeglooRealtime', () => {
 
     await expect(connecting).rejects.toMatchObject({ code: 'DISCONNECTED' });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(realtime.state).toBe('disconnected');
+    expect(realtime.status).toBe('disconnected');
     expect(events.map(([event]) => event)).toEqual(['connecting', 'disconnected']);
   });
 });

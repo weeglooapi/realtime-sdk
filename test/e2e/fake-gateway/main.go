@@ -36,13 +36,13 @@ const (
 )
 
 type connectClaims struct {
-	User     string `json:"u"`
+	User     string `json:"sub"`
 	IssuedAt int64  `json:"iat"`
 	Expires  int64  `json:"exp"`
 }
 
 type subscriptionClaims struct {
-	User     string   `json:"u"`
+	User     string   `json:"sub"`
 	Channels []string `json:"chs"`
 	Expires  int64    `json:"exp"`
 }
@@ -145,7 +145,7 @@ func (f *fake) createConnectionToken(w http.ResponseWriter, r *http.Request) {
 	f.stats.Tokens++
 	expires := now.Add(f.tokenTTL)
 	f.mu.Unlock()
-	token := "conn." + encodeClaims(connectClaims{User: user, IssuedAt: now.UnixMilli(), Expires: expires.UnixMilli()})
+	token := encodeToken("conn", connectClaims{User: user, IssuedAt: now.UnixMilli(), Expires: expires.UnixMilli()})
 	writeJSON(w, map[string]any{"token": token, "expiresAt": expires.UTC().Format("2006-01-02T15:04:05.000Z"), "endpoint": f.endpoint})
 }
 
@@ -172,7 +172,7 @@ func (f *fake) createSubscriptionToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden)
 		return
 	}
-	token := "sub." + encodeClaims(subscriptionClaims{User: user, Channels: allowed, Expires: expires.UnixMilli()})
+	token := encodeToken("sub", subscriptionClaims{User: user, Channels: allowed, Expires: expires.UnixMilli()})
 	writeJSON(w, map[string]any{"token": token, "expiresAt": expires.UTC().Format("2006-01-02T15:04:05.000Z"), "channels": allowed})
 }
 
@@ -220,17 +220,18 @@ func writeError(w http.ResponseWriter, status int) {
 	})
 }
 
-func encodeClaims(claims any) string {
+// encodeToken shapes claims like a JWT whose signature part names the kind of token; nothing is signed.
+func encodeToken(kind string, claims any) string {
 	data, _ := json.Marshal(claims)
-	return base64.RawURLEncoding.EncodeToString(data)
+	return "e30." + base64.RawURLEncoding.EncodeToString(data) + "." + kind
 }
 
 func decodeClaims(token, kind string, claims any) error {
-	payload, ok := strings.CutPrefix(token, kind+".")
-	if !ok {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || parts[2] != kind {
 		return errors.New("wrong token kind")
 	}
-	data, err := base64.RawURLEncoding.DecodeString(payload)
+	data, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
 		return err
 	}
@@ -573,6 +574,8 @@ func (f *fake) admin(w http.ResponseWriter, r *http.Request) {
 	case "unsubscribe":
 		code, _ := strconv.Atoi(query.Get("code"))
 		err = f.node.Unsubscribe(user, channel, centrifuge.WithCustomUnsubscribe(centrifuge.Unsubscribe{Code: uint32(code), Reason: query.Get("reason")}))
+	case "server-kick":
+		err = f.kickFromServerChannel(user, channel, query.Get("reason"))
 	case "server-subscribe":
 		f.withLock(func() { f.serverData[channel] = data })
 		err = f.node.Subscribe(user, channel, centrifuge.WithSubscribeData(data), centrifuge.WithRecovery(query.Get("recover") == "1"), centrifuge.WithEmitPresence(true))
@@ -585,6 +588,27 @@ func (f *fake) admin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// kickFromServerChannel tells the user's connections why before ending their server-side subscription, as the gateway does.
+func (f *fake) kickFromServerChannel(user, channel, reason string) error {
+	message := encodeServerUnsubscribe(channel, reason)
+	for _, client := range f.node.Hub().UserConnections(user) {
+		if err := client.Send(message); err != nil {
+			return err
+		}
+	}
+	return f.node.Unsubscribe(user, channel, centrifuge.WithCustomUnsubscribe(centrifuge.Unsubscribe{Code: 2000, Reason: reason}))
+}
+
+// encodeServerUnsubscribe writes a ServerMessage holding a ServerUnsubscribe (client.proto).
+func encodeServerUnsubscribe(channel, reason string) []byte {
+	inner := protowire.AppendTag(nil, 1, protowire.BytesType)
+	inner = protowire.AppendString(inner, channel)
+	inner = protowire.AppendTag(inner, 2, protowire.BytesType)
+	inner = protowire.AppendString(inner, reason)
+	outer := protowire.AppendTag(nil, 1, protowire.BytesType)
+	return protowire.AppendBytes(outer, inner)
 }
 
 func (f *fake) setTokenTTL(ms string) {

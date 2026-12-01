@@ -2,7 +2,7 @@ export { WeeglooRealtime } from './realtime';
 export type {
   ConnectedContext,
   ConnectingContext,
-  ConnectionState,
+  ConnectionStatus,
   DisconnectedContext,
   RealtimeEvents,
   RealtimeOptions,
@@ -10,7 +10,7 @@ export type {
 export { RealtimeChannel } from './channel';
 export type {
   ChannelEvents,
-  ChannelState,
+  ChannelStatus,
   Member,
   MessageContext,
   PresenceStats,

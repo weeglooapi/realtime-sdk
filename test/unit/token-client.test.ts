@@ -26,7 +26,7 @@ describe('TokenClient', () => {
 
     const token = await client.createConnectionToken();
 
-    expect(token).toEqual({ token: 't', expiresAt: new Date('2026-12-01T10:00:00.000Z'), endpoint: 'wss://cell/connection/websocket' });
+    expect(token).toEqual({ token: 't', expiresAt: new Date('2026-12-01T10:00:00.000Z'), endpoint: 'wss://cell/connection/websocket', subject: undefined });
     const [url, init] = fetch.mock.calls[0]!;
     expect(url).toBe('https://realtime.example/v1/spaces/space1/realtimes/rt1/tokens');
     expect(init.method).toBe('POST');

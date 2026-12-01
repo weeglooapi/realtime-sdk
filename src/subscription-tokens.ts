@@ -23,7 +23,10 @@ interface PendingBatch {
   channels: Set<string>;
 }
 
-/** Asks for the subscription tokens wanted in the same turn in one request per access data, so each access Script runs once for them. */
+/**
+ * Asks for the subscription tokens wanted in the same turn in one request per namespace and access data, so each access Script
+ * runs once for them. One request per namespace keeps a refusal of one namespace from failing the channels of another.
+ */
 export class SubscriptionTokenBatcher {
   private readonly pending = new Map<string, PendingBatch>();
 
@@ -35,7 +38,7 @@ export class SubscriptionTokenBatcher {
   /** A subscription token that names the channel. A refusal fails as unauthorized; a temporary failure as itself. */
   request(channel: string, data: AccessData | undefined): Promise<string> {
     return new Promise((resolve, reject) => {
-      const key = keyOf(data);
+      const key = keyOf(channel, data);
       const batch = this.batchOf(key, data);
       batch.requests.push({ channel, resolve, reject });
       batch.channels.add(channel);
@@ -96,6 +99,7 @@ export class SubscriptionTokenBatcher {
   }
 }
 
-function keyOf(data: AccessData | undefined): string {
-  return data === undefined ? '' : JSON.stringify(data);
+function keyOf(channel: string, data: AccessData | undefined): string {
+  const prefix = channel.slice(0, channel.indexOf(':'));
+  return data === undefined ? prefix : `${prefix}\n${JSON.stringify(data)}`;
 }

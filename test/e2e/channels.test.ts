@@ -9,7 +9,7 @@ async function subscribed(name: string, options = {}) {
   const channel = client.subscribe(name, options);
   const events = recordChannel(channel);
   await client.connect();
-  await until(() => channel.state === 'subscribed');
+  await until(() => channel.status === 'subscribed');
   return { user, client, channel, events };
 }
 
@@ -71,7 +71,7 @@ describe('channels', () => {
     const channels = ['private:open-1', 'private:open-2', 'private:open-3'].map((name) => client.subscribe(name, { subscriptionToken: true }));
 
     await client.connect();
-    await until(() => channels.every((channel) => channel.state === 'subscribed'));
+    await until(() => channels.every((channel) => channel.status === 'subscribed'));
 
     expect((await stats()).subscriptionTokenRequests).toEqual([['private:open-1', 'private:open-2', 'private:open-3']]);
   });
@@ -79,13 +79,13 @@ describe('channels', () => {
   it('ends a channel the access Script refused, and passes access data to it', async () => {
     const client = clientOf(newUser());
     const closed = client.subscribe('private:closed', { subscriptionToken: true });
-    const vip = client.subscribe('private:vip', { subscriptionToken: { data: { code: 'letmein' } } });
+    const vip = client.subscribe('private:vip', { subscriptionToken: { accessData: { code: 'letmein' } } });
     const ended = nextEvent<UnsubscribedContext>(closed, 'unsubscribed');
 
     await client.connect();
 
     expect(await ended).toMatchObject({ channel: 'private:closed', code: 1, error: { code: 'FORBIDDEN', status: 403 } });
-    await until(() => vip.state === 'subscribed');
+    await until(() => vip.status === 'subscribed');
     expect(client.channel('private:closed')).toBeUndefined();
   });
 
@@ -104,7 +104,7 @@ describe('channels', () => {
     const { user, client, channel, events } = await subscribed('chat:removed');
 
     await admin('unsubscribe', { user, channel: 'chat:removed', code: '2000', reason: 'kicked by the handler' });
-    await until(() => channel.state === 'unsubscribed');
+    await until(() => channel.status === 'unsubscribed');
     await sleep(1000);
 
     expect(namesOf(events, 'unsubscribed')).toEqual([[{ channel: 'chat:removed', code: 2000, reason: 'kicked by the handler' }]]);
@@ -118,7 +118,7 @@ describe('channels', () => {
     await admin('unsubscribe', { user, channel: 'chat:rejoin', code: '2600', reason: 'the channel refused the join again' });
     await until(() => namesOf(events, 'subscribed').length === 2);
 
-    expect(channel.state).toBe('subscribed');
+    expect(channel.status).toBe('subscribed');
     expect(client.channel('chat:rejoin')).toBe(channel);
     expect(namesOf(events, 'unsubscribed')).toEqual([]);
   });
@@ -140,14 +140,25 @@ describe('channels', () => {
       await expect(channel.send('a')).rejects.toMatchObject({ code: 'REJECTED', reason: 'nope' });
     });
 
-    it('answers an accepted (tick-mode) message with the publication that carries its id', async () => {
+    it('gives accepted for a tick-mode message, whose result comes as a message with its id', async () => {
       const { channel, events } = await subscribed('chat:tick');
       await admin('send-modes', { modes: 'accept' });
 
-      const result = await channel.send({ move: 'left' });
+      const result = await channel.send({ move: 'right' });
+      await until(() => namesOf(events, 'message').length === 1);
 
-      expect(result).toEqual({ status: 'done', messageId: expect.any(String), reply: { move: 'left' } });
-      expect(namesOf(events, 'message')).toEqual([[{ move: 'left' }, { channel: 'chat:tick', offset: 1, messageId: result.messageId }]]);
+      expect(result).toEqual({ status: 'accepted', messageId: expect.any(String) });
+      expect(namesOf(events, 'message')[0]![1]).toMatchObject({ messageId: result.messageId });
+    });
+
+    it('waits for the publication of an accepted message when asked', async () => {
+      const { channel, events } = await subscribed('chat:tick-wait');
+      await admin('send-modes', { modes: 'accept' });
+
+      const result = await channel.send({ move: 'left' }, { waitForResult: true });
+
+      expect(result).toEqual({ status: 'done', messageId: expect.any(String), publication: { move: 'left' } });
+      expect(namesOf(events, 'message')).toEqual([[{ move: 'left' }, { channel: 'chat:tick-wait', offset: 1, messageId: result.messageId }]]);
     });
 
     it('sends again with the same id when the reply is lost, and gets a duplicate', async () => {
@@ -166,7 +177,7 @@ describe('channels', () => {
       await expect(channel.send('x'.repeat(70000))).rejects.toMatchObject({ code: 'TOO_LARGE' });
       await expect(channel.send('x'.repeat(30000))).rejects.toMatchObject({ code: 'TOO_LARGE' });
 
-      expect(client.state).toBe('connected');
+      expect(client.status).toBe('connected');
       await expect(channel.send('small')).resolves.toMatchObject({ status: 'done' });
     });
   });
@@ -210,7 +221,7 @@ describe('channels', () => {
         events = recordChannel(channel);
       });
       await admin('server-subscribe', { user, channel: name, data: hexOf({ hello: 'server' }), recover });
-      await until(() => added.length === 1 && added[0]!.state === 'subscribed');
+      await until(() => added.length === 1 && added[0]!.status === 'subscribed');
       return { user, client, channel: added[0]!, added, events: () => events };
     }
 
@@ -224,11 +235,20 @@ describe('channels', () => {
       expect(() => channel.unsubscribe()).toThrowError(expect.objectContaining({ code: 'SERVER_SUBSCRIPTION' }));
     });
 
+    it('ends it with the reason the gateway sent before taking the connection out', async () => {
+      const { user, channel, events } = await serverSubscribed('chat:kicked', '1');
+
+      await admin('server-kick', { user, channel: 'chat:kicked', reason: 'cheating' });
+      await until(() => channel.status === 'unsubscribed');
+
+      expect(namesOf(events(), 'unsubscribed')).toEqual([[{ channel: 'chat:kicked', code: 2000, reason: 'cheating' }]]);
+    });
+
     it('ends it when the server takes the connection out', async () => {
       const { user, client, channel, events } = await serverSubscribed('chat:leaving', '1');
 
       await admin('unsubscribe', { user, channel: 'chat:leaving', code: '2000', reason: 'game over' });
-      await until(() => channel.state === 'unsubscribed');
+      await until(() => channel.status === 'unsubscribed');
 
       expect(namesOf(events(), 'unsubscribed')).toEqual([[{ channel: 'chat:leaving', code: 2000, reason: 'unsubscribed by the server' }]]);
       expect(client.channel('chat:leaving')).toBeUndefined();
@@ -251,7 +271,7 @@ describe('channels', () => {
       const { user, channel, events } = await serverSubscribed('chat:forgotten', '0');
 
       await admin('drop', { user });
-      await until(() => channel.state === 'unsubscribed');
+      await until(() => channel.status === 'unsubscribed');
 
       expect(namesOf(events(), 'unsubscribed')).toHaveLength(1);
     });

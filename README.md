@@ -91,10 +91,12 @@ The namespace's access policy decides:
 | Policy | Subscribe with |
 |---|---|
 | `Public` | `realtime.subscribe('chat:lobby')` |
-| `Personal` | `realtime.subscribe('inbox:' + myUserId)` — the name after the prefix must be the caller's id |
-| `Token` | `realtime.subscribe('match:42', { subscriptionToken: true })` — the SDK asks Weegloo for a subscription token, which runs the namespace's access Script. Pass what the Script reads with `subscriptionToken: { data: { inviteCode } }` |
+| `Personal` | `realtime.subscribe('inbox:' + realtime.userId)` after `connect()` — the name after the prefix must be the connection's user id |
+| `Token` | `realtime.subscribe('match:42', { subscriptionToken: true })` — the SDK asks Weegloo for a subscription token, which runs the namespace's access Script. Pass what the Script reads with `subscriptionToken: { accessData: { inviteCode } }` |
 
-Channels subscribed together with the same `data` share one token request (up to 20 channels), so the access Script runs once for them. A channel the Script does not allow ends with `unsubscribed` code `1` and `error.code === 'FORBIDDEN'`.
+Channels of one namespace subscribed together with the same `accessData` share one token request (up to 20 channels), so the access Script runs once for them. A channel the Script does not allow ends with `unsubscribed` code `1` and `error.code === 'FORBIDDEN'`.
+
+A subscription token lasts as long as a connection token (10 minutes), and the SDK gets a new one before it runs out. So the access Script runs again with the same `accessData` about every 10 minutes per subscription, counted in the Organization's Script executions. Write it to give the same answer for the same data: check membership rather than use up a one-time code.
 
 The channel's handler can also refuse a subscriber (`unsubscribed` code `403`, `reason` such as `forbidden`, `kicked`, `full`).
 
@@ -104,13 +106,15 @@ The channel's handler can also refuse a subscriber (`unsubscribed` code `403`, `
 
 | `status` | Meaning |
 |---|---|
-| `done` | Processed. `reply` is the handler's answer: its reply in immediate mode, or the publication that answered the message in tick mode |
+| `done` | Processed. `reply` is the handler's reply to the sender, if it gave one |
+| `accepted` | Tick mode: queued for the channel's next tick |
 | `duplicate` | A message with this id was already processed or accepted — treat it as sent |
-| `accepted` | Tick mode only: queued for the next tick and no answer came (or `waitForResult: false`) |
 
-Each message has an id (a UUID unless you pass `messageId`). The SDK sends the same message again — with the same id, so the channel processes it once — when no answer comes in time, when the connection drops while sending, and when the channel is `BUSY`; 3 tries by default (`attempts`). Publications that answer a message carry its id as `context.messageId` in the `message` event, so the sender can tell its own message apart.
+Each message has an id: a UUID, or your own `messageId` (at most 128 bytes), which must be unique for the user across tabs and devices — the channel takes a repeated id of the same user as a duplicate. The SDK sends the same message again, with the same id, when no answer comes in time, when the connection drops while sending, and when the channel is `BUSY`; 3 tries by default (`attempts`). Publications that answer a message carry its id as `context.messageId` in the `message` event, so the sender can tell its own message apart.
 
-In a **tick-mode** channel, a message is accepted at once and processed on the next tick; its result is a publication. The SDK waits for the publication that carries the message's id (`resultTimeout`, 2 s by default) and sends the message again if none comes. For inputs sent every tick that the handler does not answer one by one, pass `{ waitForResult: false }` to resolve as soon as the message is accepted.
+In a **tick-mode** channel, a message is `accepted` at once and processed on the next tick; what it caused comes as `message` events. A handler can tie a result to the message (the built-in `chat-room` and `relay` do). Then `{ waitForResult: true }` makes `send()` wait for that publication, give it as `publication`, and send the message again when none comes in `resultTimeout` (2 s). Leave it off for handlers that answer with a state per tick: there the resend could be processed again in a busy channel, since a channel remembers only its last 128 message ids.
+
+One connection may send 50 messages a second (bursts of 100). For input sampled on every frame, send the latest state at a fixed rate instead. Handle every `send()` promise: one rejected with nobody awaiting it is an unhandled rejection.
 
 Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY`, `RATE_LIMITED` (more than 50 sends a second on one connection), `TOO_LARGE` (over the Organization's message size, or over 64 KB), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
 
@@ -126,7 +130,7 @@ realtime.on('serverSubscribed', (match) => {
 });
 ```
 
-`channel.serverSide` is `true` for these. You can send to them like any channel, but only the server can take the connection out (`unsubscribe()` throws `SERVER_SUBSCRIPTION`).
+`channel.serverSide` is `true` for these. You can send to them like any channel, but only the server can take the connection out (`unsubscribe()` throws `SERVER_SUBSCRIPTION`); a kick tells why in the `unsubscribed` event's `reason`. A listener added later can read the latest join data from `channel.joinData`.
 
 ### When a channel ends
 
@@ -141,7 +145,7 @@ realtime.on('serverSubscribed', (match) => {
 
 ### Connection
 
-`connect()` resolves once connected; the SDK then reconnects on its own until `disconnect()` or a final refusal. `disconnected` tells why it stopped:
+`connect()` resolves once connected. Then `realtime.userId` is the connection's user id: the member's id, or for a SpaceAccessToken an id made for the connection, which changes when it connects again with a new token. The SDK reconnects on its own until `disconnect()` or a final refusal; `disconnect()` also rejects a `connect()` still waiting, with `DISCONNECTED`. `disconnected` tells why it stopped:
 
 | `code` | Why |
 |---|---|
@@ -151,7 +155,9 @@ realtime.on('serverSubscribed', (match) => {
 | `3503` | The Realtime was turned off or deleted, or the Organization was suspended |
 | `3504` | The Organization has as many connections as its plan allows |
 
-`getToken` is called whenever a new token is needed: to connect, every few minutes before the connection token expires, and when the server drops the session because the member's access changed. Return the member's current access token; return nothing to stop as unauthorized. A failed call (throwing) is retried.
+`getToken` is called whenever a new token is needed: to connect, every few minutes before the connection token expires, and when the server drops the session because the member's access changed. Return the member's current access token; return nothing to stop as unauthorized. A failed call (throwing) is retried and reported as an `error` event, so log those.
+
+A SpaceAccessToken in a public page is readable by anyone who opens it. Bind it to a role that allows nothing but `Execute` on the Realtime.
 
 ---
 
@@ -187,11 +193,11 @@ const { clients, users } = await room.presenceStats();
 | `forceFloat32` | Encode fractional numbers as 32-bit floats (smaller game updates) |
 | `debug` | Log the protocol traffic |
 
-Methods: `connect()`, `disconnect()`, `subscribe(name, { data, presence, subscriptionToken })`, `channel(name)`, `channels()`, `send(name, data, options)`. Property `state`: `'disconnected' | 'connecting' | 'connected'`. Events: `connecting`, `connected`, `disconnected`, `serverSubscribed`, `error` (problems the SDK retries; for logging).
+Methods: `connect()`, `disconnect()`, `subscribe(name, { data, presence, subscriptionToken })`, `channel(name)`, `channels()`, `send(name, data, options)`. Properties: `status` (`'disconnected' | 'connecting' | 'connected'`), `userId`. Events: `connecting`, `connected` (`{ clientId, userId }`), `disconnected`, `serverSubscribed`, `error` (problems the SDK retries; for logging).
 
 ### `RealtimeChannel`
 
-Methods: `send(data, { messageId, attempts, waitForResult, resultTimeout })`, `presence()`, `presenceStats()`, `unsubscribe()`. Properties: `name`, `state` (`'subscribing' | 'subscribed' | 'unsubscribed'`), `serverSide`. Events: `state`, `message`, `join`, `leave`, `subscribing`, `subscribed` (`{ recovered }`), `unsubscribed`, `error`.
+Methods: `send(data, { messageId, attempts, waitForResult, resultTimeout })`, `presence()`, `presenceStats()`, `unsubscribe()`. Properties: `name`, `status` (`'subscribing' | 'subscribed' | 'unsubscribed'`), `serverSide`, `joinData` (the data of the latest `state` event). Events: `state`, `message`, `join`, `leave`, `subscribing`, `subscribed` (`{ recovered }`), `unsubscribed`, `error`.
 
 `on(event, listener)` returns a function that removes the listener. A listener that throws does not break the SDK; the error is rethrown outside it, where the runtime reports uncaught errors.
 
