@@ -27,7 +27,7 @@ export interface SendOptions {
   /**
    * Tick-mode channels accept a message and answer it with a publication on a later tick. True: wait for the publication that
    * carries the message's id, give it as `publication`, and send the message again when none comes in `resultTimeout`. Only for
-   * handlers that answer each message that way (the built-in chat-room and relay do). Default false: resolve with `accepted`.
+   * handlers that answer each message that way (the built-in ChatRoom and Relay do). Default false: resolve with `accepted`.
    */
   waitForResult?: boolean;
   /** With `waitForResult`, how long to wait for the publication before sending the message again, in ms. Default 2000. */
