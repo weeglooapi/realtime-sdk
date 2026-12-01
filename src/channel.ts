@@ -67,8 +67,8 @@ export interface UnsubscribedContext {
   channel: string;
   /**
    * 0: `unsubscribe()`. 1: no subscription token (see `error`). 403: the channel refused the subscription (`reason`, such as
-   * `forbidden`, `kicked`, `full`). 2000: the server took the connection out of the channel (`reason` tells why when it did).
-   * Others: the gateway's codes.
+   * `forbidden`, `kicked`, `full`). 2000: the server took the connection out of the channel (`reason` tells why when it did). 2100: the
+   * channel's namespace was deleted or made again under the same name. Others: the gateway's codes.
    */
   code: number;
   reason: string;
@@ -307,9 +307,9 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     this.emit('unsubscribed', error ? { channel: this.name, code, reason, error } : { channel: this.name, code, reason });
   }
 
-  /** Ends a server-side channel the server took the connection out of. @internal */
-  handleServerUnsubscribed(reason = 'unsubscribed by the server'): void {
-    this.handleUnsubscribed(SERVER_UNSUBSCRIBE_CODE, reason);
+  /** Ends a server-side channel the server took the connection out of, with the gateway's code when it sent one. @internal */
+  handleServerUnsubscribed(reason = 'unsubscribed by the server', code = SERVER_UNSUBSCRIBE_CODE): void {
+    this.handleUnsubscribed(code, reason);
   }
 
   /** Fails the sends waiting for the subscription, which will not come while the client is disconnected. @internal */

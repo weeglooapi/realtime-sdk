@@ -38,6 +38,8 @@ export interface ServerUnsubscribe {
   /** The engine channel: "<realtime id>:<channel>". */
   channel: string;
   reason: string;
+  /** The code the gateway ends the subscription with; 0 when it sends none. */
+  code: number;
 }
 
 /** Reads an asynchronous message from the gateway (proto `ServerMessage`); undefined for a kind this SDK does not know. */
@@ -57,13 +59,15 @@ export function decodeServerMessage(bytes: Uint8Array): ServerUnsubscribe | unde
 
 function decodeServerUnsubscribe(bytes: Uint8Array): ServerUnsubscribe {
   const reader = new ProtoReader(bytes);
-  const unsubscribe: ServerUnsubscribe = { channel: '', reason: '' };
+  const unsubscribe: ServerUnsubscribe = { channel: '', reason: '', code: 0 };
   while (!reader.done()) {
     const tag = reader.varint();
     if (tag === 1 * 8 + WIRE_LENGTH_DELIMITED) {
       unsubscribe.channel = utf8Decoder.decode(reader.bytes());
     } else if (tag === 2 * 8 + WIRE_LENGTH_DELIMITED) {
       unsubscribe.reason = utf8Decoder.decode(reader.bytes());
+    } else if (tag === 3 * 8 + WIRE_VARINT) {
+      unsubscribe.code = reader.varint();
     } else {
       reader.skip(tag % 8);
     }

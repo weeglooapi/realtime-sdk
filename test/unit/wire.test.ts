@@ -2,7 +2,7 @@ import protobuf from 'protobufjs';
 import { describe, expect, it } from 'vitest';
 
 import { RealtimeError } from '../../src/errors';
-import { decodeClientSendReply, encodeClientSend, SendStatus } from '../../src/wire';
+import { decodeClientSendReply, decodeServerMessage, encodeClientSend, SendStatus } from '../../src/wire';
 
 // The messages of realtime-engine/proto/realtimeengine/v1/client.proto and the SendStatus of channel.proto.
 const root = protobuf.parse(`
@@ -10,6 +10,8 @@ const root = protobuf.parse(`
   package realtimeengine.v1;
   message ClientSend { string channel = 1; string message_id = 2; bytes data = 3; }
   message ClientSendReply { SendStatus status = 1; bytes data = 2; string reason = 3; }
+  message ServerUnsubscribe { string channel = 1; string reason = 2; uint32 code = 3; }
+  message ServerMessage { oneof message { ServerUnsubscribe unsubscribe = 1; } }
   enum SendStatus {
     SEND_STATUS_UNSPECIFIED = 0; SEND_STATUS_ACCEPTED = 1; SEND_STATUS_DONE = 2;
     SEND_STATUS_BUSY = 3; SEND_STATUS_REJECTED = 4; SEND_STATUS_DUPLICATE = 5;
@@ -18,6 +20,7 @@ const root = protobuf.parse(`
 const ClientSend = root.lookupType('realtimeengine.v1.ClientSend');
 const ClientSendReply = root.lookupType('realtimeengine.v1.ClientSendReply');
 const ProtoSendStatus = root.lookupEnum('realtimeengine.v1.SendStatus');
+const ServerMessage = root.lookupType('realtimeengine.v1.ServerMessage');
 
 describe('encodeClientSend', () => {
   it('writes what protobuf reads as a ClientSend', () => {
@@ -76,5 +79,19 @@ describe('decodeClientSendReply', () => {
 
   it('reads no bytes as an unset reply', () => {
     expect(decodeClientSendReply(new Uint8Array(0))).toEqual({ status: 0, data: new Uint8Array(0), reason: '' });
+  });
+});
+
+describe('decodeServerMessage', () => {
+  it('reads the channel, the reason and the code of a ServerUnsubscribe', () => {
+    const bytes = ServerMessage.encode({ unsubscribe: { channel: 'rt1:chat:room', reason: 'namespace deleted', code: 2100 } }).finish();
+
+    expect(decodeServerMessage(bytes)).toEqual({ channel: 'rt1:chat:room', reason: 'namespace deleted', code: 2100 });
+  });
+
+  it('reads a ServerUnsubscribe without a code as code 0', () => {
+    const bytes = ServerMessage.encode({ unsubscribe: { channel: 'rt1:chat:room', reason: 'cheating' } }).finish();
+
+    expect(decodeServerMessage(bytes)).toEqual({ channel: 'rt1:chat:room', reason: 'cheating', code: 0 });
   });
 });

@@ -11,7 +11,7 @@ import type { SendOptions, SendResult } from './sender';
 import { SubscriptionTokenBatcher, tokenGroupOf, type AccessData } from './subscription-tokens';
 import { TokenClient, type ConnectionToken, type WeeglooTokenSource } from './token-client';
 import { VERSION } from './version';
-import { decodeServerMessage } from './wire';
+import { decodeServerMessage, type ServerUnsubscribe } from './wire';
 
 const DEFAULT_BASE_URL = 'https://realtime.weegloo.com';
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -111,7 +111,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
   private readonly subscriptionTokens: SubscriptionTokenBatcher;
   private readonly host: ChannelHost;
   private readonly channelsByName = new Map<string, RealtimeChannel>();
-  private readonly serverUnsubscribeReasons = new Map<string, string>();
+  private readonly serverUnsubscribes = new Map<string, ServerUnsubscribe>();
   private connectWaiters = new Set<ConnectWaiter>();
   private client: Centrifuge | undefined;
   private currentStatus: ConnectionStatus = 'disconnected';
@@ -392,7 +392,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     if (name === undefined) {
       return;
     }
-    this.serverUnsubscribeReasons.delete(context.channel);
+    this.serverUnsubscribes.delete(context.channel);
     const existing = this.channelsByName.get(name);
     if (existing && !existing.serverSide) {
       return;
@@ -409,17 +409,17 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
 
   /** Ends a server-side channel: the server took the connection out, or did not let it back in on reconnect. */
   private handleServerUnsubscribed(engineChannel: string): void {
-    const reason = this.serverUnsubscribeReasons.get(engineChannel);
-    this.serverUnsubscribeReasons.delete(engineChannel);
-    this.serverChannelOf(engineChannel)?.handleServerUnsubscribed(reason || undefined);
+    const unsubscribe = this.serverUnsubscribes.get(engineChannel);
+    this.serverUnsubscribes.delete(engineChannel);
+    this.serverChannelOf(engineChannel)?.handleServerUnsubscribed(unsubscribe?.reason || undefined, unsubscribe?.code || undefined);
   }
 
-  /** Keeps why the gateway is about to end a server-side subscription; centrifuge-js does not pass that reason on. */
+  /** Keeps why and with which code the gateway is about to end a server-side subscription; centrifuge-js passes neither on. */
   private handleServerMessage(context: CentrifugeMessageContext): void {
     try {
       const unsubscribe = decodeServerMessage(context.data instanceof Uint8Array ? context.data : new Uint8Array(0));
       if (unsubscribe && this.serverChannelOf(unsubscribe.channel)) {
-        this.serverUnsubscribeReasons.set(unsubscribe.channel, unsubscribe.reason);
+        this.serverUnsubscribes.set(unsubscribe.channel, unsubscribe);
       }
     } catch (error) {
       this.emit('error', asRealtimeError(error));

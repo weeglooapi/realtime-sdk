@@ -578,7 +578,8 @@ func (f *fake) admin(w http.ResponseWriter, r *http.Request) {
 		code, _ := strconv.Atoi(query.Get("code"))
 		err = f.node.Unsubscribe(user, channel, centrifuge.WithCustomUnsubscribe(centrifuge.Unsubscribe{Code: uint32(code), Reason: query.Get("reason")}))
 	case "server-kick":
-		err = f.kickFromServerChannel(user, channel, query.Get("reason"))
+		code, _ := strconv.Atoi(query.Get("code"))
+		err = f.kickFromServerChannel(user, channel, query.Get("reason"), uint32(code))
 	case "server-subscribe":
 		f.withLock(func() { f.serverData[channel] = data })
 		err = f.node.Subscribe(user, channel, centrifuge.WithSubscribeData(data), centrifuge.WithRecovery(query.Get("recover") == "1"), centrifuge.WithEmitPresence(true))
@@ -593,23 +594,28 @@ func (f *fake) admin(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// kickFromServerChannel tells the user's connections why before ending their server-side subscription, as the gateway does.
-func (f *fake) kickFromServerChannel(user, channel, reason string) error {
-	message := encodeServerUnsubscribe(channel, reason)
+// kickFromServerChannel tells the user's connections why, and with which code when one is given, before ending their server-side
+// subscription, as the gateway does.
+func (f *fake) kickFromServerChannel(user, channel, reason string, code uint32) error {
+	message := encodeServerUnsubscribe(channel, reason, code)
 	for _, client := range f.node.Hub().UserConnections(user) {
 		if err := client.Send(message); err != nil {
 			return err
 		}
 	}
-	return f.node.Unsubscribe(user, channel, centrifuge.WithCustomUnsubscribe(centrifuge.Unsubscribe{Code: 2000, Reason: reason}))
+	return f.node.Unsubscribe(user, channel, centrifuge.WithCustomUnsubscribe(centrifuge.Unsubscribe{Code: max(code, 2000), Reason: reason}))
 }
 
-// encodeServerUnsubscribe writes a ServerMessage holding a ServerUnsubscribe (client.proto).
-func encodeServerUnsubscribe(channel, reason string) []byte {
+// encodeServerUnsubscribe writes a ServerMessage holding a ServerUnsubscribe (client.proto), without the code when it is 0.
+func encodeServerUnsubscribe(channel, reason string, code uint32) []byte {
 	inner := protowire.AppendTag(nil, 1, protowire.BytesType)
 	inner = protowire.AppendString(inner, channel)
 	inner = protowire.AppendTag(inner, 2, protowire.BytesType)
 	inner = protowire.AppendString(inner, reason)
+	if code != 0 {
+		inner = protowire.AppendTag(inner, 3, protowire.VarintType)
+		inner = protowire.AppendVarint(inner, uint64(code))
+	}
 	outer := protowire.AppendTag(nil, 1, protowire.BytesType)
 	return protowire.AppendBytes(outer, inner)
 }

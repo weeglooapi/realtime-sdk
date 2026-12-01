@@ -257,6 +257,15 @@ describe('channels', () => {
       expect(namesOf(events(), 'unsubscribed')).toEqual([[{ channel: 'chat:kicked', code: 2000, reason: 'cheating' }]]);
     });
 
+    it('ends it with the code the gateway sent, such as 2100 when the namespace is deleted', async () => {
+      const { user, channel, events } = await serverSubscribed('chat:gone', '1');
+
+      await admin('server-kick', { user, channel: 'chat:gone', reason: 'namespace deleted', code: '2100' });
+      await until(() => channel.status === 'unsubscribed');
+
+      expect(namesOf(events(), 'unsubscribed')).toEqual([[{ channel: 'chat:gone', code: 2100, reason: 'namespace deleted' }]]);
+    });
+
     it('ends it when the server takes the connection out', async () => {
       const { user, client, channel, events } = await serverSubscribed('chat:leaving', '1');
 

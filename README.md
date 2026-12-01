@@ -145,6 +145,9 @@ realtime.on('serverSubscribed', (match) => {
 | `106` | The connection already holds as many channels as it may (128), or `data` is over the Organization's message size |
 | `403` | The channel refused the subscription (`reason`) |
 | `2000` | The server took the connection out of the channel, such as a kick by the handler or the Space's admin |
+| `2100` | The channel's namespace was deleted, or made again under the same name (`reason`: `namespace deleted`) |
+
+While a namespace is being replaced, joining its channels fails for a moment: the channel reports an `error` (`UNAVAILABLE`, `reason` `namespace changed`) and the SDK subscribes again by itself.
 
 ### Connection
 
