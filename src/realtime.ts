@@ -5,6 +5,7 @@ import { RealtimeChannel, type ChannelHost, type ChannelSubscription, type Subsc
 import { assertChannelName, assertId, channelNameOf, engineChannelOf } from './channel-name';
 import { PayloadCodec } from './codec';
 import { Emitter } from './emitter';
+import { splittingWebSocketOf, type WebSocketClass } from './frame-splitter';
 import { RealtimeError } from './errors';
 import type { SendOptions, SendResult } from './sender';
 import { SubscriptionTokenBatcher, tokenGroupOf, type AccessData } from './subscription-tokens';
@@ -69,9 +70,9 @@ export interface ConnectedContext {
 /** Why the client stopped; it does not reconnect on its own. */
 export interface DisconnectedContext {
   /**
-   * 0: `disconnect()`. 1: connecting cannot work — the Weegloo token was refused, or the setup is wrong (see `error`). 3: the client
-   * sent the gateway more than it takes in one WebSocket message (2 MiB), as when subscribing at once to far more channels than a
-   * connection may hold (128) with large data. 3500: the gateway refused the token. 3503: the Realtime was turned off or deleted, or
+   * 0: `disconnect()`. 1: connecting cannot work — the Weegloo token was refused, or the setup is wrong (see `error`). 3: the gateway
+   * closed the connection over a WebSocket message longer than it takes (64 KiB); the client keeps its messages within that, so the
+   * gateway takes less than this version expects. 3500: the gateway refused the token. 3503: the Realtime was turned off or deleted, or
    * the Organization is suspended. 3504: the Organization has as many connections as its plan allows.
    */
   code: number;
@@ -292,7 +293,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
       debug: this.debug,
       name: CLIENT_NAME,
       version: VERSION,
-      ...(this.websocket === undefined ? {} : { websocket: this.websocket }),
+      ...websocketOptionOf(this.websocket),
     });
     this.bind(client);
     try {
@@ -503,6 +504,15 @@ function tokenOptionsOf(name: string, option: SubscribeOptions['subscriptionToke
 
 function asRealtimeError(error: unknown): RealtimeError {
   return error instanceof RealtimeError ? error : new RealtimeError('UNAVAILABLE', 'connecting failed', { cause: error });
+}
+
+/** The WebSocket class of the client, the given one or the global one, made to send a long batch of commands as several messages. */
+function websocketOptionOf(websocket: unknown): { websocket?: unknown } {
+  const base = websocket ?? (globalThis as { WebSocket?: unknown }).WebSocket;
+  if (typeof base !== 'function') {
+    return websocket === undefined ? {} : { websocket };
+  }
+  return { websocket: splittingWebSocketOf(base as WebSocketClass) };
 }
 
 /** A setup no retry can fix, such as no WebSocket in Node.js 20 without the websocket option. */

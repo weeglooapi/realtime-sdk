@@ -118,7 +118,7 @@ In a **tick-mode** channel, a message is `accepted` at once and processed on the
 
 One connection may send 50 messages a second (bursts of 100). For input sampled on every frame, send the latest state at a fixed rate instead. Handle every `send()` promise: one rejected with nobody awaiting it is an unhandled rejection.
 
-Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY`, `RATE_LIMITED` (more than 50 sends a second on one connection), `TOO_LARGE` (over the Organization's message size), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
+Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY`, `RATE_LIMITED` (more than 50 sends a second on one connection), `TOO_LARGE` (over the Organization's message size), `BAD_REQUEST` (the data nests arrays and objects more than 64 deep, or holds a value MessagePack cannot carry), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
 
 ### Channels the server puts you in
 
@@ -154,7 +154,7 @@ realtime.on('serverSubscribed', (match) => {
 |---|---|
 | `0` | `disconnect()` |
 | `1` | Connecting cannot work: the Weegloo token was refused (`error.code`: `UNAUTHORIZED`, `FORBIDDEN` — no permission, the Organization's Realtime is suspended or over its monthly messages — or `NOT_FOUND`), or the setup is wrong (`BAD_REQUEST`, such as no WebSocket on Node.js 20) |
-| `3` | The client sent the gateway more than one WebSocket message holds (2 MiB). This happens on subscribing at once to far more channels than one connection may hold (128) with large `data`, and it happens again on `connect()`: subscribe to fewer channels |
+| `3` | The gateway closed the connection over a WebSocket message longer than it takes (64 KiB). The client keeps every message within that, so the gateway takes less than this version of the client expects |
 | `3500` | The gateway refused the connection token |
 | `3503` | The Realtime was turned off or deleted, or the Organization was suspended |
 | `3504` | The Organization has as many connections as its plan allows |
@@ -207,7 +207,7 @@ Methods: `send(data, { messageId, attempts, waitForResult, resultTimeout })`, `p
 
 ### Data
 
-Values go over the wire as MessagePack: objects, arrays, strings, numbers, booleans, `null`, `Uint8Array` and `Date`. `undefined` properties are left out, as in JSON. The subscription's `data` is at most 4 KiB.
+Values go over the wire as MessagePack: objects, arrays, strings, numbers, booleans, `null`, `Uint8Array` and `Date`. `undefined` properties are left out, as in JSON. Arrays and objects nest at most 64 deep. The subscription's `data` is at most 4 KiB.
 
 ---
 

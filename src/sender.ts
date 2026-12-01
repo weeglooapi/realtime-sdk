@@ -1,6 +1,7 @@
 import { callFailureOf, isCallError, type CallFailure } from './call-errors';
 import type { PayloadCodec } from './codec';
 import { RealtimeError } from './errors';
+import { MAX_WEBSOCKET_MESSAGE_BYTES } from './frame-splitter';
 import { decodeClientSendReply, encodeClientSend, SendStatus, type ClientSendReply } from './wire';
 
 const DEFAULT_ATTEMPTS = 3;
@@ -10,7 +11,6 @@ const BUSY_RESEND_BASE_DELAY_MS = 1000;
 /** A channel knows a message id again for 10 seconds after it last saw it; a later resend could be processed a second time. */
 const RESEND_WINDOW_MS = 9000;
 const MAX_MESSAGE_ID_BYTES = 128;
-const MAX_WEBSOCKET_MESSAGE_BYTES = 2 * 1024 * 1024;
 const COMMAND_OVERHEAD_BYTES = 64;
 
 const utf8 = new TextEncoder();

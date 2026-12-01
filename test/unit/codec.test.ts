@@ -50,6 +50,13 @@ describe('PayloadCodec', () => {
     }
   });
 
+  it('sends data nested 64 deep and fails with BAD_REQUEST past that, as the gateway refuses it', () => {
+    const nested = (depth: number): unknown => (depth === 1 ? [] : [nested(depth - 1)]);
+
+    expect(codec.decode(codec.encode(nested(64)))).toEqual(nested(64));
+    expect(() => codec.encode(nested(65))).toThrowError(expect.objectContaining({ code: 'BAD_REQUEST' }));
+  });
+
   it('fails with DECODE_FAILED on bytes that are not MessagePack', () => {
     expect(() => codec.decode(new Uint8Array([0xc1]))).toThrowError(expect.objectContaining({ code: 'DECODE_FAILED' }));
   });

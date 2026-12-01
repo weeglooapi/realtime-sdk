@@ -35,7 +35,7 @@ const (
 	statusDuplicate = 5
 
 	// websocketMessageSizeLimit is the gateway's bound on one WebSocket message from a client.
-	websocketMessageSizeLimit = 2 << 20
+	websocketMessageSizeLimit = 64 << 10
 )
 
 type connectClaims struct {

@@ -3,6 +3,8 @@ import { Decoder, Encoder } from '@msgpack/msgpack';
 import { RealtimeError } from './errors';
 
 const EMPTY = new Uint8Array(0);
+/** How deep arrays and maps may nest in data; the gateway refuses deeper data. */
+const MAX_DEPTH = 64;
 
 /** Turns app values into the MessagePack the channels read, and back. */
 export class PayloadCodec {
@@ -10,12 +12,19 @@ export class PayloadCodec {
   private readonly decoder = new Decoder();
 
   constructor(forceFloat32: boolean) {
-    this.encoder = new Encoder({ ignoreUndefined: true, forceFloat32 });
+    this.encoder = new Encoder({ ignoreUndefined: true, forceFloat32, maxDepth: MAX_DEPTH });
   }
 
   /** MessagePack of a value; no bytes for undefined. */
   encode(value: unknown): Uint8Array {
-    return value === undefined ? EMPTY : this.encoder.encode(value);
+    if (value === undefined) {
+      return EMPTY;
+    }
+    try {
+      return this.encoder.encode(value);
+    } catch (cause) {
+      throw new RealtimeError('BAD_REQUEST', `data cannot be sent as MessagePack: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    }
   }
 
   /** The value of MessagePack bytes, which other users may have written; undefined for no bytes. */
