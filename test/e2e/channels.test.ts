@@ -66,6 +66,19 @@ describe('channels', () => {
     expect(namesOf(events, 'state')[1]).toEqual(['join', { channel: 'norec:room', resubscribed: true }]);
   });
 
+  it('subscribes many channels with large data in one message, and again after the connection drops', async () => {
+    const user = newUser();
+    const client = clientOf(user);
+    const events = Array.from({ length: 20 }, (_, i) => recordChannel(client.subscribe(`chat:big-${i}`, { data: 'x'.repeat(4000) })));
+    await client.connect();
+    await until(() => events.every((recorded) => namesOf(recorded, 'subscribed').length === 1));
+
+    await admin('drop', { user });
+    await until(() => events.every((recorded) => namesOf(recorded, 'subscribed').length === 2));
+
+    expect(client.status).toBe('connected');
+  });
+
   it('asks once for the subscription tokens of channels subscribed together', async () => {
     const client = clientOf(newUser());
     const channels = ['private:open-1', 'private:open-2', 'private:open-3'].map((name) => client.subscribe(name, { subscriptionToken: true }));
@@ -175,7 +188,7 @@ describe('channels', () => {
       const { client, channel } = await subscribed('chat:large');
 
       await expect(channel.send('x'.repeat(70000))).rejects.toMatchObject({ code: 'TOO_LARGE' });
-      await expect(channel.send('x'.repeat(30000))).rejects.toMatchObject({ code: 'TOO_LARGE' });
+      await expect(channel.send('x'.repeat(3 * 1024 * 1024))).rejects.toMatchObject({ code: 'TOO_LARGE' });
 
       expect(client.status).toBe('connected');
       await expect(channel.send('small')).resolves.toMatchObject({ status: 'done' });

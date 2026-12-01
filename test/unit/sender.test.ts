@@ -215,8 +215,12 @@ describe('sendMessage', () => {
   it('refuses a message larger than a WebSocket message before sending', async () => {
     const { target } = targetWith([]);
 
-    await expect(sendMessage(target, codec, new Uint8Array(65536))).rejects.toMatchObject({ code: 'TOO_LARGE' });
+    await expect(sendMessage(target, codec, new Uint8Array(2 * 1024 * 1024))).rejects.toMatchObject({ code: 'TOO_LARGE' });
     expect(target.rpc).not.toHaveBeenCalled();
+  });
+
+  it('leaves a 64 KiB message to the gateway', async () => {
+    await expect(sendMessage(targetWith([{ status: DONE }]).target, codec, new Uint8Array(65536))).resolves.toMatchObject({ status: 'done' });
   });
 
   it('does not send to a channel that will not take it', async () => {

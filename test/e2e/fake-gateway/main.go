@@ -33,6 +33,9 @@ const (
 	statusBusy      = 3
 	statusRejected  = 4
 	statusDuplicate = 5
+
+	// websocketMessageSizeLimit is the gateway's bound on one WebSocket message from a client.
+	websocketMessageSizeLimit = 2 << 20
 )
 
 type connectClaims struct {
@@ -95,7 +98,7 @@ func main() {
 
 func (f *fake) routes() http.Handler {
 	mux := http.NewServeMux()
-	mux.Handle("/connection/websocket", centrifuge.NewWebsocketHandler(f.node, centrifuge.WebsocketConfig{CheckOrigin: func(*http.Request) bool { return true }}))
+	mux.Handle("/connection/websocket", centrifuge.NewWebsocketHandler(f.node, centrifuge.WebsocketConfig{CheckOrigin: func(*http.Request) bool { return true }, MessageSizeLimit: websocketMessageSizeLimit}))
 	mux.HandleFunc("POST /v1/spaces/{space}/realtimes/{realtime}/tokens", f.createConnectionToken)
 	mux.HandleFunc("POST /v1/spaces/{space}/realtimes/{realtime}/subscription-tokens", f.createSubscriptionToken)
 	mux.HandleFunc("OPTIONS /v1/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })

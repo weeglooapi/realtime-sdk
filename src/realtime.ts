@@ -70,9 +70,9 @@ export interface ConnectedContext {
 export interface DisconnectedContext {
   /**
    * 0: `disconnect()`. 1: connecting cannot work — the Weegloo token was refused, or the setup is wrong (see `error`). 3: the client
-   * sent the gateway more than it takes in one WebSocket message (64 KB), as when reconnecting with many subscriptions with large
-   * data or tokens. 3500: the gateway refused the token. 3503: the Realtime was turned off or deleted, or the Organization is
-   * suspended. 3504: the Organization has as many connections as its plan allows.
+   * sent the gateway more than it takes in one WebSocket message (2 MiB), as when subscribing at once to far more channels than a
+   * connection may hold (128) with large data. 3500: the gateway refused the token. 3503: the Realtime was turned off or deleted, or
+   * the Organization is suspended. 3504: the Organization has as many connections as its plan allows.
    */
   code: number;
   reason: string;
