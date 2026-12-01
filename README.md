@@ -147,7 +147,7 @@ realtime.on('serverSubscribed', (match) => {
 | `2000` | The server took the connection out of the channel, such as a kick by the handler or the Space's admin |
 | `2100` | The channel's namespace was deleted, or made again under the same name (`reason`: `namespace deleted`) |
 
-While a namespace is being replaced, joining its channels fails for a moment: the channel reports an `error` (`UNAVAILABLE`, `reason` `namespace changed`) and the SDK subscribes again by itself.
+While a namespace is being replaced, or while a channel cannot take a join for a moment (it is moving to another server, or the store that keeps its state does not answer), joining fails for a moment: the channel reports an `error` (`UNAVAILABLE`, `reason` `namespace changed` or `busy`) and the SDK subscribes again by itself.
 
 ### Connection
 
