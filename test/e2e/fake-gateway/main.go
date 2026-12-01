@@ -98,9 +98,23 @@ func (f *fake) routes() http.Handler {
 	mux.Handle("/connection/websocket", centrifuge.NewWebsocketHandler(f.node, centrifuge.WebsocketConfig{CheckOrigin: func(*http.Request) bool { return true }}))
 	mux.HandleFunc("POST /v1/spaces/{space}/realtimes/{realtime}/tokens", f.createConnectionToken)
 	mux.HandleFunc("POST /v1/spaces/{space}/realtimes/{realtime}/subscription-tokens", f.createSubscriptionToken)
+	mux.HandleFunc("OPTIONS /v1/", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	mux.HandleFunc("POST /admin/{action}", f.admin)
 	mux.HandleFunc("GET /admin/stats", f.readStats)
-	return mux
+	if directory := os.Getenv("FAKE_GATEWAY_STATIC_DIR"); directory != "" {
+		mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.Dir(directory))))
+	}
+	return allowBrowsers(mux)
+}
+
+// allowBrowsers answers CORS as the Realtime service does, so a page on another origin can call the token API.
+func allowBrowsers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (f *fake) reset() {
