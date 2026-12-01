@@ -225,8 +225,10 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     this.setState('subscribed');
     this.tokenRefusal = undefined;
     if (!(resubscribed && context.wasRecovering && context.recovered)) {
-      this.stateGiven = true;
-      this.emitDecoded(context.data, (data) => this.emit('state', data, { channel: this.name, resubscribed }));
+      this.emitDecoded(context.data, (data) => {
+        this.stateGiven = true;
+        this.emit('state', data, { channel: this.name, resubscribed });
+      });
     }
     this.emit('subscribed', { channel: this.name, recovered: context.recovered });
   }

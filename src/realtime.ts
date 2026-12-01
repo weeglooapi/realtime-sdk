@@ -247,6 +247,9 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
         }
         this.emit('error', failure);
         await sleep(backoffOf(attempt));
+        if (generation !== this.generation) {
+          throw failure;
+        }
       }
     }
   }
