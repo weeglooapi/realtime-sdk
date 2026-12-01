@@ -7,6 +7,8 @@ const DEFAULT_ATTEMPTS = 3;
 const DEFAULT_RESULT_TIMEOUT_MS = 2000;
 const RESEND_BASE_DELAY_MS = 250;
 const BUSY_RESEND_BASE_DELAY_MS = 1000;
+/** A channel knows a message id again for 10 seconds after it last saw it; a later resend could be processed a second time. */
+const RESEND_WINDOW_MS = 9000;
 const MAX_MESSAGE_ID_BYTES = 128;
 const MAX_WEBSOCKET_MESSAGE_BYTES = 65536;
 const COMMAND_OVERHEAD_BYTES = 64;
@@ -71,6 +73,8 @@ interface Delivery {
   request: Uint8Array;
   options: SendOptions;
   watch: ResultWatch;
+  /** When the request first went out, if it did. */
+  firstSentAt?: number;
 }
 
 /** Sends a message, and sends it again with the same id while no answer comes. */
@@ -94,18 +98,23 @@ async function sendUntilAnswered(delivery: Delivery): Promise<SendResult> {
     if (outcome.kind === 'result') {
       return outcome.result;
     }
-    if (attempt >= attempts) {
+    const delay = outcome.kind === 'retry' ? resendDelayOf(attempt, outcome.error) : 0;
+    if (attempt >= attempts || !isResendInWindow(delivery, delay)) {
       return lastOutcomeOf(outcome, delivery.messageId);
     }
-    if (outcome.kind === 'retry') {
-      await sleep(resendDelayOf(attempt, outcome.error));
-    }
+    await sleep(delay);
   }
+}
+
+/** A resend after the delay still reaches the channel while it knows the message id from the first sending. */
+function isResendInWindow(delivery: Delivery, delay: number): boolean {
+  return delivery.firstSentAt === undefined || Date.now() + delay - delivery.firstSentAt <= RESEND_WINDOW_MS;
 }
 
 async function sendOnce(delivery: Delivery): Promise<Attempt> {
   try {
     await delivery.target.whenSubscribed();
+    delivery.firstSentAt ??= Date.now();
     const reply = decodeClientSendReply(await delivery.target.rpc(delivery.request));
     return await outcomeOf(reply, delivery);
   } catch (thrown) {

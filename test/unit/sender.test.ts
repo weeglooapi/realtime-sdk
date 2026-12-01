@@ -172,6 +172,30 @@ describe('sendMessage', () => {
     expect(requests).toHaveLength(1);
   });
 
+  it('stops sending again once the channel would no longer know the message id', async () => {
+    vi.useFakeTimers();
+    try {
+      const requests: Uint8Array[] = [];
+      const target: SendTarget = {
+        engineChannel: 'rt1:chat:room',
+        whenSubscribed: () => Promise.resolve(),
+        rpc: (request) => {
+          requests.push(request);
+          return new Promise((_, reject) => setTimeout(() => reject({ code: 1, message: 'timeout' }), 5000));
+        },
+        watchResult: () => ({ wait: async () => undefined, stop: () => undefined }),
+      };
+
+      const sending = sendMessage(target, codec, 'x').catch((error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(20000);
+
+      expect(await sending).toMatchObject({ code: 'TIMEOUT' });
+      expect(requests).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('sends again after a temporary server error only', async () => {
     const temporary = targetWith([{ error: { code: 100, message: 'internal', temporary: true } }, { status: DONE }]);
 

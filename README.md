@@ -112,7 +112,7 @@ The channel's handler can also refuse a subscriber (`unsubscribed` code `403`, `
 
 Each message has an id: a UUID, or your own `messageId` (at most 128 bytes), which must be unique for the user across tabs and devices — the channel takes a repeated id of the same user as a duplicate. The SDK sends the same message again, with the same id, when no answer comes in time, when the connection drops while sending, and when the channel is `BUSY`; 3 tries by default (`attempts`). Publications that answer a message carry its id as `context.messageId` in the `message` event, so the sender can tell its own message apart.
 
-A channel remembers the last 128 message ids it processed. A message sent again after more than that many other messages went through the channel is processed again; this can happen when an answer was lost in a busy channel.
+A channel knows a message id again for 10 seconds after it last saw it, so the SDK sends a message again only within 9 seconds of the first sending; after that it gives up with the last error (or `accepted`).
 
 In a **tick-mode** channel, a message is `accepted` at once and processed on the next tick; what it caused comes as `message` events. A handler can tie a result to the message (the built-in `chat-room` and `relay` do). Then `{ waitForResult: true }` makes `send()` wait for that publication, give it as `publication`, and send the message again when none comes in `resultTimeout` (2 s). The publication is matched by id alone, so ids must also be unique across users (the SDK's UUIDs are). Leave it off for handlers that answer with a state per tick: every message would be sent twice.
 
