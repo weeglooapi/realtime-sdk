@@ -1,4 +1,4 @@
-import { Centrifuge, UnauthorizedError } from 'centrifuge/build/protobuf';
+import { Centrifuge, disconnectedCodes, UnauthorizedError } from 'centrifuge/build/protobuf';
 import type { ErrorContext as CentrifugeErrorContext, MessageContext as CentrifugeMessageContext, ServerSubscribedContext } from 'centrifuge/build/protobuf';
 
 import { RealtimeChannel, type ChannelHost, type ChannelSubscription, type SubscribeOptions } from './channel';
@@ -7,7 +7,7 @@ import { PayloadCodec } from './codec';
 import { Emitter } from './emitter';
 import { RealtimeError } from './errors';
 import type { SendOptions, SendResult } from './sender';
-import { SubscriptionTokenBatcher, type AccessData } from './subscription-tokens';
+import { SubscriptionTokenBatcher, tokenGroupOf, type AccessData } from './subscription-tokens';
 import { TokenClient, type ConnectionToken, type WeeglooTokenSource } from './token-client';
 import { VERSION } from './version';
 import { decodeServerMessage } from './wire';
@@ -18,9 +18,9 @@ const TOKEN_REQUEST_TIMEOUT_MS = 10000;
 const FIRST_TOKEN_MIN_DELAY_MS = 500;
 const FIRST_TOKEN_MAX_DELAY_MS = 20000;
 const MAX_SUBSCRIBE_DATA_BYTES = 4096;
-const UNAUTHORIZED_DISCONNECT_CODE = 1;
-const TRANSPORT_CLOSED_CODE = 1;
 const CLIENT_NAME = 'weegloo-realtime-js';
+/** centrifuge-js reports these itself with the token error as a string; the SDK reports the error with its details instead. */
+const TOKEN_ERROR_TYPES: ReadonlySet<string> = new Set(['connectToken', 'refreshToken']);
 
 /** How to reach a Weegloo Realtime. */
 export interface RealtimeOptions {
@@ -46,7 +46,7 @@ export interface RealtimeOptions {
   timeout?: number;
   /** Encode fractional numbers as 32-bit floats, as games often do for positions. Default false. */
   forceFloat32?: boolean;
-  /** Log the protocol traffic to the console. */
+  /** Log the protocol traffic to the console, tokens included. */
   debug?: boolean;
 }
 
@@ -69,8 +69,10 @@ export interface ConnectedContext {
 /** Why the client stopped; it does not reconnect on its own. */
 export interface DisconnectedContext {
   /**
-   * 0: `disconnect()`. 1: the Weegloo token was refused (see `error`). 3500: the gateway refused the token. 3503: the Realtime
-   * was turned off or deleted, or the Organization is suspended. 3504: the Organization has as many connections as it may.
+   * 0: `disconnect()`. 1: connecting cannot work — the Weegloo token was refused, or the setup is wrong (see `error`). 3: the client
+   * sent the gateway more than it takes in one WebSocket message (64 KB), as when reconnecting with many subscriptions with large
+   * data or tokens. 3500: the gateway refused the token. 3503: the Realtime was turned off or deleted, or the Organization is
+   * suspended. 3504: the Organization has as many connections as its plan allows.
    */
   code: number;
   reason: string;
@@ -108,15 +110,15 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
   private readonly subscriptionTokens: SubscriptionTokenBatcher;
   private readonly host: ChannelHost;
   private readonly channelsByName = new Map<string, RealtimeChannel>();
-  private readonly connectWaiters = new Set<ConnectWaiter>();
-  private client: Centrifuge | undefined;
   private readonly serverUnsubscribeReasons = new Map<string, string>();
+  private connectWaiters = new Set<ConnectWaiter>();
+  private client: Centrifuge | undefined;
   private currentStatus: ConnectionStatus = 'disconnected';
-  private latestTokenSubject: string | undefined;
-  private connectedUserId: string | undefined;
   private starting = false;
   private generation = 0;
   private authFailure: RealtimeError | undefined;
+  private latestTokenSubject: string | undefined;
+  private connectedUserId: string | undefined;
 
   constructor(options: RealtimeOptions) {
     super();
@@ -136,7 +138,11 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
       fetch: fetchOf(options.fetch),
       timeout: TOKEN_REQUEST_TIMEOUT_MS,
     });
-    this.subscriptionTokens = new SubscriptionTokenBatcher(this.tokens, (name, error) => this.channelsByName.get(name)?.recordTokenRefusal(error));
+    this.subscriptionTokens = new SubscriptionTokenBatcher(
+      this.tokens,
+      (name, error) => this.channelsByName.get(name)?.recordTokenRefusal(error),
+      (group) => this.channelsOfTokenGroup(group),
+    );
     this.host = this.createHost();
   }
 
@@ -161,7 +167,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     const connected = this.waitForConnection();
     this.authFailure = undefined;
     if (this.client) {
-      this.client.connect();
+      this.reconnect(this.client);
     } else if (!this.starting) {
       void this.start(this.generation);
     }
@@ -172,11 +178,11 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
   disconnect(): void {
     this.generation++;
     this.starting = false;
-    this.client?.disconnect();
-    if (this.currentStatus !== 'disconnected') {
-      this.handleDisconnected(0, 'disconnect called');
+    if (this.client) {
+      this.client.disconnect();
+    } else if (this.currentStatus !== 'disconnected') {
+      this.handleDisconnected(disconnectedCodes.disconnectCalled, 'disconnect called');
     }
-    this.settleConnectWaiters(new RealtimeError('DISCONNECTED', 'disconnect called'));
   }
 
   /** Joins a channel, `prefix:name`. Subscribing before `connect()` is fine: the subscription starts once connected. */
@@ -185,7 +191,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     if (this.channelsByName.has(name)) {
       throw new RealtimeError('ALREADY_SUBSCRIBED', `already subscribed to ${name}: use channel("${name}")`);
     }
-    const channel = new RealtimeChannel(this.host, name, engineChannelOf(this.realtimeId, name), this.subscriptionOf(options));
+    const channel = RealtimeChannel.create(this.host, name, engineChannelOf(this.realtimeId, name), this.subscriptionOf(name, options));
     this.channelsByName.set(name, channel);
     if (this.client) {
       channel.attach(this.client);
@@ -223,31 +229,39 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     };
   }
 
-  private subscriptionOf(options: SubscribeOptions): ChannelSubscription {
+  private subscriptionOf(name: string, options: SubscribeOptions): ChannelSubscription {
     const data = options.data === undefined ? undefined : this.codec.encode(options.data);
     if (data && data.length > MAX_SUBSCRIBE_DATA_BYTES) {
       throw new RealtimeError('TOO_LARGE', `subscribe data is ${data.length} bytes; at most ${MAX_SUBSCRIBE_DATA_BYTES}`);
     }
-    return { data, presence: options.presence === true, token: tokenOptionsOf(options.subscriptionToken) };
+    return { data, presence: options.presence === true, token: tokenOptionsOf(name, options.subscriptionToken) };
   }
 
+  /** The client-side channels still in a token group, which a subscription token request may cover. */
+  private channelsOfTokenGroup(group: string): string[] {
+    return this.channels()
+      .filter((channel) => channel.status !== 'unsubscribed' && channel.tokenGroup === group)
+      .map((channel) => channel.name);
+  }
+
+  /** Gets the first token and opens the client; ends `starting` before any event, so a listener's connect() starts anew. */
   private async start(generation: number): Promise<void> {
     this.starting = true;
     this.enterConnecting(0, 'connect called');
+    let first: ConnectionToken;
     try {
-      const first = await this.firstConnectionToken(generation);
-      if (generation === this.generation) {
-        this.latestTokenSubject = first.subject;
-        this.open(first);
-      }
+      first = await this.firstConnectionToken(generation);
     } catch (error) {
       if (generation === this.generation) {
-        this.failBeforeOpening(asRealtimeError(error));
-      }
-    } finally {
-      if (generation === this.generation) {
         this.starting = false;
+        this.failConnecting(asRealtimeError(error));
       }
+      return;
+    }
+    if (generation === this.generation) {
+      this.starting = false;
+      this.latestTokenSubject = first.subject;
+      this.open(first);
     }
   }
 
@@ -269,6 +283,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     }
   }
 
+  /** Creates the centrifuge client and connects it; the channels subscribe on it once it is known to work. */
   private open(first: ConnectionToken): void {
     const client = new Centrifuge(first.endpoint, {
       token: first.token,
@@ -279,12 +294,25 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
       version: VERSION,
       ...(this.websocket === undefined ? {} : { websocket: this.websocket }),
     });
-    this.client = client;
     this.bind(client);
+    try {
+      client.connect();
+    } catch (error) {
+      this.failConnecting(setupFailureOf(error));
+      return;
+    }
+    this.client = client;
     for (const channel of this.channelsByName.values()) {
       channel.attach(client);
     }
-    client.connect();
+  }
+
+  private reconnect(client: Centrifuge): void {
+    try {
+      client.connect();
+    } catch (error) {
+      this.failConnecting(setupFailureOf(error));
+    }
   }
 
   private async nextConnectionToken(): Promise<string> {
@@ -295,6 +323,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     } catch (error) {
       const failure = asRealtimeError(error);
       if (failure.retryable) {
+        this.emit('error', failure);
         throw failure;
       }
       this.authFailure = failure;
@@ -302,23 +331,30 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     }
   }
 
-  private failBeforeOpening(error: RealtimeError): void {
+  /** Stops for good with code 1: connecting cannot work as things stand. */
+  private failConnecting(error: RealtimeError): void {
     this.authFailure = error;
-    this.handleDisconnected(UNAUTHORIZED_DISCONNECT_CODE, error.message);
+    this.handleDisconnected(disconnectedCodes.unauthorized, error.message);
   }
 
   private bind(client: Centrifuge): void {
     client.on('connecting', (context) => this.enterConnecting(context.code, context.reason));
     client.on('connected', (context) => this.handleConnected(context.client));
     client.on('disconnected', (context) => this.handleDisconnected(context.code, context.reason));
-    client.on('error', (context) => this.emit('error', clientErrorOf(context)));
+    client.on('error', (context) => this.reportClientError(context));
     client.on('message', (context) => this.handleServerMessage(context));
     client.on('subscribed', (context) => this.handleServerSubscribed(context));
-    client.on('subscribing', (context) => this.serverChannelOf(context.channel)?.handleSubscribing(TRANSPORT_CLOSED_CODE, 'transport closed'));
+    client.on('subscribing', (context) => this.serverChannelOf(context.channel)?.handleServerSubscribing());
     client.on('unsubscribed', (context) => this.handleServerUnsubscribed(context.channel));
     client.on('publication', (context) => this.serverChannelOf(context.channel)?.handlePublication(context));
     client.on('join', (context) => this.serverChannelOf(context.channel)?.handleJoin(context.info));
     client.on('leave', (context) => this.serverChannelOf(context.channel)?.handleLeave(context.info));
+  }
+
+  private reportClientError(context: CentrifugeErrorContext): void {
+    if (!TOKEN_ERROR_TYPES.has(context.type)) {
+      this.emit('error', new RealtimeError('UNAVAILABLE', `${context.type} failed: ${context.error.message}`, { reason: context.error.message }));
+    }
   }
 
   private enterConnecting(code: number, reason: string): void {
@@ -333,15 +369,21 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     this.authFailure = undefined;
     this.connectedUserId = this.latestTokenSubject;
     this.currentStatus = 'connected';
+    const waiters = this.takeConnectWaiters();
     this.emit('connected', { clientId, userId: this.connectedUserId });
-    this.settleConnectWaiters();
+    settle(waiters);
   }
 
+  /** Settles the connect() calls made before it, so one a listener makes connects anew. */
   private handleDisconnected(code: number, reason: string): void {
-    const error = code === UNAUTHORIZED_DISCONNECT_CODE ? this.authFailure ?? new RealtimeError('UNAUTHORIZED', 'the Weegloo token was refused') : undefined;
+    const error = code === disconnectedCodes.unauthorized ? this.authFailure ?? new RealtimeError('UNAUTHORIZED', 'the Weegloo token was refused') : undefined;
     this.currentStatus = 'disconnected';
+    const waiters = this.takeConnectWaiters();
+    for (const channel of this.channelsByName.values()) {
+      channel.handleClientDisconnected();
+    }
     this.emit('disconnected', error ? { code, reason, error } : { code, reason });
-    this.settleConnectWaiters(error ?? new RealtimeError('DISCONNECTED', `disconnected: ${reason} (${code})`, { reason }));
+    settle(waiters, error ?? new RealtimeError('DISCONNECTED', `disconnected: ${reason} (${code})`, { reason }));
   }
 
   private handleServerSubscribed(context: ServerSubscribedContext): void {
@@ -358,7 +400,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
   }
 
   private addServerChannel(name: string, engineChannel: string): RealtimeChannel {
-    const channel = new RealtimeChannel(this.host, name, engineChannel, undefined);
+    const channel = RealtimeChannel.create(this.host, name, engineChannel, undefined);
     this.channelsByName.set(name, channel);
     this.emit('serverSubscribed', channel);
     return channel;
@@ -379,7 +421,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
         this.serverUnsubscribeReasons.set(unsubscribe.channel, unsubscribe.reason);
       }
     } catch (error) {
-      this.emit('error', error as RealtimeError);
+      this.emit('error', asRealtimeError(error));
     }
   }
 
@@ -401,15 +443,20 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     });
   }
 
-  private settleConnectWaiters(error?: RealtimeError): void {
-    for (const waiter of this.connectWaiters) {
-      if (error) {
-        waiter.reject(error);
-      } else {
-        waiter.resolve();
-      }
+  private takeConnectWaiters(): Set<ConnectWaiter> {
+    const waiters = this.connectWaiters;
+    this.connectWaiters = new Set();
+    return waiters;
+  }
+}
+
+function settle(waiters: Set<ConnectWaiter>, error?: RealtimeError): void {
+  for (const waiter of waiters) {
+    if (error) {
+      waiter.reject(error);
+    } else {
+      waiter.resolve();
     }
-    this.connectWaiters.clear();
   }
 }
 
@@ -446,26 +493,27 @@ function fetchOf(custom: typeof fetch | undefined): typeof fetch {
   return (input, init) => target.call(globalThis, input, init);
 }
 
-function tokenOptionsOf(option: SubscribeOptions['subscriptionToken']): ChannelSubscription['token'] {
-  if (option === true) {
-    return { data: undefined };
+function tokenOptionsOf(name: string, option: SubscribeOptions['subscriptionToken']): ChannelSubscription['token'] {
+  if (option !== true && (typeof option !== 'object' || option === null)) {
+    return undefined;
   }
-  if (typeof option === 'object' && option !== null) {
-    return { data: option.accessData };
-  }
-  return undefined;
+  const data = option === true ? undefined : option.accessData;
+  return { data, group: tokenGroupOf(name, data) };
 }
 
 function asRealtimeError(error: unknown): RealtimeError {
   return error instanceof RealtimeError ? error : new RealtimeError('UNAVAILABLE', 'connecting failed', { cause: error });
 }
 
-function clientErrorOf(context: CentrifugeErrorContext): RealtimeError {
-  return new RealtimeError('UNAVAILABLE', `${context.type} failed: ${context.error.message}`, { reason: context.error.message });
+/** A setup no retry can fix, such as no WebSocket in Node.js 20 without the websocket option. */
+function setupFailureOf(error: unknown): RealtimeError {
+  const message = error instanceof Error ? error.message : String(error);
+  return new RealtimeError('BAD_REQUEST', `the client cannot connect as set up: ${message}`, { cause: error, retryable: false });
 }
 
+/** A delay that doubles per attempt from 0.5–1 s up to 20 s, spread at random so clients that failed together retry apart. */
 function backoffOf(attempt: number): number {
-  const ceiling = Math.min(FIRST_TOKEN_MAX_DELAY_MS, FIRST_TOKEN_MIN_DELAY_MS * 2 ** attempt);
+  const ceiling = Math.min(FIRST_TOKEN_MAX_DELAY_MS, FIRST_TOKEN_MIN_DELAY_MS * 2 ** (attempt + 1));
   return FIRST_TOKEN_MIN_DELAY_MS + Math.random() * (ceiling - FIRST_TOKEN_MIN_DELAY_MS);
 }
 

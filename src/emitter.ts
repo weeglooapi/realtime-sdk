@@ -3,46 +3,50 @@ type Listener = (...args: any[]) => void;
 
 /** Typed events whose listeners cannot break the emitter: a throwing listener is reported, not propagated. */
 export class Emitter<Events extends { [E in keyof Events]: Listener }> {
-  private readonly listeners = new Map<keyof Events, Set<Listener>>();
+  private readonly listeners = new Map<keyof Events, Map<Listener, Listener>>();
 
   /** Calls the listener on each event; returns a function that stops it. */
   on<E extends keyof Events>(event: E, listener: Events[E]): () => void {
-    let set = this.listeners.get(event);
-    if (!set) {
-      set = new Set();
-      this.listeners.set(event, set);
-    }
-    set.add(listener);
-    return () => this.off(event, listener);
+    return this.add(event, listener, listener);
   }
 
   /** Calls the listener on the next event only; returns a function that stops it. */
   once<E extends keyof Events>(event: E, listener: Events[E]): () => void {
-    const wrapper = ((...args: Parameters<Events[E]>) => {
-      this.off(event, wrapper);
+    const call: Listener = (...args) => {
+      this.off(event, listener);
       listener(...args);
-    }) as Events[E];
-    return this.on(event, wrapper);
+    };
+    return this.add(event, listener, call);
   }
 
-  /** Stops calling the listener. */
+  /** Stops calling the listener, whether added with `on` or `once`. */
   off<E extends keyof Events>(event: E, listener: Events[E]): void {
     this.listeners.get(event)?.delete(listener);
   }
 
   /** Calls the listeners of an event in the order they were added. */
   protected emit<E extends keyof Events>(event: E, ...args: Parameters<Events[E]>): void {
-    const set = this.listeners.get(event);
-    if (!set) {
+    const calls = this.listeners.get(event);
+    if (!calls) {
       return;
     }
-    for (const listener of [...set]) {
+    for (const call of [...calls.values()]) {
       try {
-        listener(...args);
+        call(...args);
       } catch (error) {
         reportListenerFailure(error);
       }
     }
+  }
+
+  private add<E extends keyof Events>(event: E, listener: Events[E], call: Listener): () => void {
+    let calls = this.listeners.get(event);
+    if (!calls) {
+      calls = new Map();
+      this.listeners.set(event, calls);
+    }
+    calls.set(listener, call);
+    return () => this.off(event, listener);
   }
 }
 

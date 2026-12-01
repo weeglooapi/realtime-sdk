@@ -1,3 +1,4 @@
+import { callFailureOf, isCallError, type CallFailure } from './call-errors';
 import type { PayloadCodec } from './codec';
 import { RealtimeError } from './errors';
 import { decodeClientSendReply, encodeClientSend, SendStatus, type ClientSendReply } from './wire';
@@ -5,6 +6,7 @@ import { decodeClientSendReply, encodeClientSend, SendStatus, type ClientSendRep
 const DEFAULT_ATTEMPTS = 3;
 const DEFAULT_RESULT_TIMEOUT_MS = 2000;
 const RESEND_BASE_DELAY_MS = 250;
+const BUSY_RESEND_BASE_DELAY_MS = 1000;
 const MAX_MESSAGE_ID_BYTES = 128;
 const MAX_WEBSOCKET_MESSAGE_BYTES = 65536;
 const COMMAND_OVERHEAD_BYTES = 64;
@@ -58,19 +60,6 @@ export interface SendTarget {
   watchResult(messageId: string): ResultWatch;
 }
 
-/** Centrifuge's error shape for calls that failed. */
-interface CallError {
-  code: number;
-  message?: string;
-  temporary?: boolean;
-}
-
-/** A failure and whether sending the same message again may still go through. */
-interface SendFailure {
-  error: RealtimeError;
-  resend: boolean;
-}
-
 /** What one sending of a message came to. */
 type Attempt = { kind: 'result'; result: SendResult } | { kind: 'retry'; error: RealtimeError } | { kind: 'unanswered' };
 
@@ -109,7 +98,7 @@ async function sendUntilAnswered(delivery: Delivery): Promise<SendResult> {
       return lastOutcomeOf(outcome, delivery.messageId);
     }
     if (outcome.kind === 'retry') {
-      await sleep(resendDelayOf(attempt));
+      await sleep(resendDelayOf(attempt, outcome.error));
     }
   }
 }
@@ -121,7 +110,7 @@ async function sendOnce(delivery: Delivery): Promise<Attempt> {
     return await outcomeOf(reply, delivery);
   } catch (thrown) {
     const failure = sendFailureOf(thrown);
-    if (!failure.resend) {
+    if (!failure.retry) {
       throw failure.error;
     }
     return { kind: 'retry', error: failure.error };
@@ -170,43 +159,14 @@ function resultOf(reply: ClientSendReply, messageId: string, codec: PayloadCodec
   }
 }
 
-function sendFailureOf(thrown: unknown): SendFailure {
+function sendFailureOf(thrown: unknown): CallFailure {
   if (thrown instanceof RealtimeError) {
-    return { error: thrown, resend: thrown.code === 'TIMEOUT' || thrown.code === 'BUSY' };
+    return { error: thrown, retry: thrown.code === 'TIMEOUT' || thrown.code === 'BUSY' };
   }
   if (isCallError(thrown)) {
-    return callFailureOf(thrown);
+    return callFailureOf(thrown, 'message');
   }
-  return { error: new RealtimeError('UNAVAILABLE', 'the message could not be sent', { cause: thrown }), resend: false };
-}
-
-function callFailureOf(error: CallError): SendFailure {
-  const reason = error.message || undefined;
-  switch (error.code) {
-    case 1:
-      return { error: new RealtimeError('TIMEOUT', 'no answer to the message in time', { reason }), resend: true };
-    case 2:
-    case 10:
-    case 11:
-      return { error: new RealtimeError('UNAVAILABLE', 'the connection closed while sending', { reason }), resend: true };
-    case 3:
-    case 4:
-      return { error: new RealtimeError('DISCONNECTED', 'the client was disconnected', { reason }), resend: false };
-    case 103:
-      return { error: new RealtimeError('FORBIDDEN', 'the channel is not open to this connection', { reason }), resend: false };
-    case 106:
-      return { error: new RealtimeError('TOO_LARGE', 'the message is larger than the Organization allows', { reason }), resend: false };
-    case 107:
-      return { error: new RealtimeError('BAD_REQUEST', 'the gateway could not read the message', { reason }), resend: false };
-    case 111:
-      return { error: new RealtimeError('RATE_LIMITED', 'the connection sent faster than it may', { reason }), resend: false };
-    default:
-      return { error: new RealtimeError('UNAVAILABLE', `sending failed (${error.code})`, { reason, retryable: error.temporary === true }), resend: error.temporary === true };
-  }
-}
-
-function isCallError(value: unknown): value is CallError {
-  return typeof value === 'object' && value !== null && typeof (value as CallError).code === 'number';
+  return { error: new RealtimeError('UNAVAILABLE', 'the message could not be sent', { cause: thrown }), retry: false };
 }
 
 /** A larger message would make the gateway close the connection instead of refusing the message. */
@@ -230,8 +190,9 @@ function newMessageId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-function resendDelayOf(attempt: number): number {
-  const base = RESEND_BASE_DELAY_MS * 2 ** (attempt - 1);
+/** A busy channel or Organization needs longer to free up than a lost answer takes to send again. */
+function resendDelayOf(attempt: number, error: RealtimeError): number {
+  const base = (error.code === 'BUSY' ? BUSY_RESEND_BASE_DELAY_MS : RESEND_BASE_DELAY_MS) * 2 ** (attempt - 1);
   return base / 2 + Math.random() * base;
 }
 

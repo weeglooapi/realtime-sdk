@@ -69,6 +69,35 @@ describe('WeeglooRealtime', () => {
     ]);
   });
 
+  it('lets a disconnected listener connect again without the earlier failure', async () => {
+    const fetch = vi.fn(async () => json({ reason: 'suspended' }, 403));
+    const realtime = realtimeWith(fetch);
+    let again: Promise<void> | undefined;
+    realtime.once('disconnected', () => {
+      again = realtime.connect();
+    });
+
+    const firstError: unknown = await realtime.connect().catch((error: unknown) => error);
+    const againError: unknown = await again?.catch((error: unknown) => error);
+
+    expect(firstError).toMatchObject({ code: 'FORBIDDEN' });
+    expect(againError).toMatchObject({ code: 'FORBIDDEN' });
+    expect(againError).not.toBe(firstError);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('stops on a setup that cannot connect, and connects again without throwing', async () => {
+    const fetch = vi.fn(async () => json({ token: 't', endpoint: 'http://127.0.0.1:1/connection' }));
+    const realtime = realtimeWith(fetch);
+
+    await expect(realtime.connect()).rejects.toMatchObject({ code: 'BAD_REQUEST', retryable: false });
+    const again = realtime.connect();
+
+    await expect(again).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(realtime.status).toBe('disconnected');
+  });
+
   it('retries a token exchange that failed for a while, reporting each failure', async () => {
     vi.useFakeTimers();
     const fetch = vi.fn().mockResolvedValueOnce(json({}, 503)).mockResolvedValueOnce(json({}, 503)).mockResolvedValue(json({ reason: 'no' }, 401));

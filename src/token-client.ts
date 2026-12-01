@@ -5,7 +5,6 @@ const utf8Decoder = new TextDecoder();
 /** A token to connect to the Realtime and the address to connect to. */
 export interface ConnectionToken {
   token: string;
-  expiresAt: Date;
   endpoint: string;
   /** The token's subject, which the gateway takes as the connection's user id. */
   subject: string | undefined;
@@ -14,7 +13,6 @@ export interface ConnectionToken {
 /** A token that lets the caller into channels of `Token` namespaces. */
 export interface SubscriptionToken {
   token: string;
-  expiresAt: Date;
   channels: string[];
 }
 
@@ -28,6 +26,7 @@ export interface TokenClientConfig {
   realtimeId: string;
   getToken: WeeglooTokenSource;
   fetch: typeof fetch;
+  /** How long getToken, and then the request with its body, may take, in ms. */
   timeout: number;
 }
 
@@ -45,77 +44,88 @@ export class TokenClient {
   async createConnectionToken(): Promise<ConnectionToken> {
     const body = await this.post('tokens');
     const token = stringOf(body, 'token');
-    return {
-      token,
-      expiresAt: dateOf(body, 'expiresAt'),
-      endpoint: stringOf(body, 'endpoint'),
-      subject: subjectOf(token),
-    };
+    return { token, endpoint: stringOf(body, 'endpoint'), subject: subjectOf(token) };
   }
 
   /** Asks the namespaces' access Scripts for a token to the channels; only the allowed channels come back. */
   async createSubscriptionToken(channels: string[], data: Record<string, unknown> | undefined): Promise<SubscriptionToken> {
     const body = await this.post('subscription-tokens', data === undefined ? { channels } : { channels, data });
-    return {
-      token: stringOf(body, 'token'),
-      expiresAt: dateOf(body, 'expiresAt'),
-      channels: stringsOf(body, 'channels'),
-    };
+    return { token: stringOf(body, 'token'), channels: stringsOf(body, 'channels') };
   }
 
   private async post(resource: string, payload?: unknown): Promise<Record<string, unknown>> {
-    const response = await this.fetchWithTimeout(this.urlOf(resource), {
-      method: 'POST',
-      headers: this.headersOf(await this.weeglooToken(), payload !== undefined),
-      body: payload === undefined ? undefined : JSON.stringify(payload),
-    });
-    const body = await bodyOf(response);
-    if (!response.ok) {
-      throw httpFailureOf(response.status, body);
+    const weeglooToken = await this.weeglooToken();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), this.config.timeout);
+    try {
+      const response = await this.send(resource, weeglooToken, payload, controller.signal);
+      return okBodyOf(response, await bodyOf(response));
+    } finally {
+      clearTimeout(timer);
     }
-    if (typeof body !== 'object' || body === null) {
-      throw new RealtimeError('UNAVAILABLE', 'the Realtime API answered without JSON', { status: response.status });
-    }
-    return body as Record<string, unknown>;
   }
 
-  private urlOf(resource: string): string {
+  private async send(resource: string, weeglooToken: string, payload: unknown, signal: AbortSignal): Promise<Response> {
     const { baseUrl, spaceId, realtimeId } = this.config;
-    return `${baseUrl}/v1/spaces/${spaceId}/realtimes/${realtimeId}/${resource}`;
-  }
-
-  private headersOf(weeglooToken: string, hasBody: boolean): Record<string, string> {
-    const headers: Record<string, string> = { Authorization: `Bearer ${weeglooToken}` };
-    if (hasBody) {
-      headers['Content-Type'] = 'application/json';
+    try {
+      return await this.config.fetch(`${baseUrl}/v1/spaces/${spaceId}/realtimes/${realtimeId}/${resource}`, {
+        method: 'POST',
+        headers: headersOf(weeglooToken, payload !== undefined),
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+        signal,
+      });
+    } catch (cause) {
+      throw new RealtimeError('UNAVAILABLE', 'the Realtime API could not be reached', { cause });
     }
-    return headers;
   }
 
   private async weeglooToken(): Promise<string> {
     let token: string | null | undefined;
     try {
-      token = await this.config.getToken();
+      token = await withTimeout(Promise.resolve().then(this.config.getToken), this.config.timeout);
     } catch (cause) {
-      throw new RealtimeError('UNAVAILABLE', 'getToken failed', { cause });
+      throw new RealtimeError('UNAVAILABLE', 'getToken failed or did not answer in time', { cause });
     }
     if (typeof token !== 'string' || token.length === 0) {
       throw new RealtimeError('UNAUTHORIZED', 'getToken gave no Weegloo token: sign the member in, or pass a SpaceAccessToken');
     }
     return token;
   }
+}
 
-  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.config.timeout);
-    try {
-      return await this.config.fetch(url, { ...init, signal: controller.signal });
-    } catch (cause) {
-      throw new RealtimeError('UNAVAILABLE', 'the Realtime API could not be reached', { cause });
-    } finally {
-      clearTimeout(timer);
-    }
+function headersOf(weeglooToken: string, hasBody: boolean): Record<string, string> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${weeglooToken}` };
+  if (hasBody) {
+    headers['Content-Type'] = 'application/json';
   }
+  return headers;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeout: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`no answer in ${timeout} ms`)), timeout);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+/** The JSON body of a successful answer, or the error the answer stands for. */
+function okBodyOf(response: Response, body: unknown): Record<string, unknown> {
+  if (!response.ok) {
+    throw httpFailureOf(response.status, body);
+  }
+  if (typeof body !== 'object' || body === null) {
+    throw new RealtimeError('UNAVAILABLE', 'the Realtime API answered without JSON', { status: response.status });
+  }
+  return body as Record<string, unknown>;
 }
 
 /** The `sub` claim of a JWT, read without verifying it: the SDK only names the connection with it. */
@@ -183,13 +193,4 @@ function stringsOf(body: Record<string, unknown>, key: string): string[] {
     throw new RealtimeError('UNAVAILABLE', `the Realtime API answered without "${key}"`);
   }
   return value as string[];
-}
-
-function dateOf(body: Record<string, unknown>, key: string): Date {
-  const value = body[key];
-  const date = new Date(typeof value === 'number' ? value : stringOf(body, key));
-  if (Number.isNaN(date.getTime())) {
-    throw new RealtimeError('UNAVAILABLE', `the Realtime API answered an unreadable "${key}"`);
-  }
-  return date;
 }

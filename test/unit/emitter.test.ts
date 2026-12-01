@@ -26,6 +26,17 @@ describe('Emitter', () => {
     expect(seen).toEqual(['a1', 'b1']);
   });
 
+  it('stops a once listener by the listener it was added with', () => {
+    const events = new Events();
+    const listener = vi.fn();
+    events.once('tick', listener);
+
+    events.off('tick', listener);
+    events.fire(1);
+
+    expect(listener).not.toHaveBeenCalled();
+  });
+
   it('keeps calling the other listeners when one throws, and reports the error outside the emit', () => {
     vi.useFakeTimers();
     const events = new Events();

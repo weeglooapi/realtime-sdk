@@ -136,7 +136,7 @@ describe('sendMessage', () => {
     });
   });
 
-  it('sends again while the channel is busy, then fails as BUSY', async () => {
+  it('sends again while the channel is busy, then fails as BUSY', { timeout: 10000 }, async () => {
     const recovered = targetWith([{ status: BUSY }, { status: DONE }]);
     const busy = targetWith([{ status: BUSY }, { status: BUSY }, { status: BUSY }]);
 

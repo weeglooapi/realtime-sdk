@@ -24,12 +24,12 @@ function hostWith(rpcReply?: { status: number }, overrides: Partial<ChannelHost>
 }
 
 function serverChannel(host: ChannelHost) {
-  return new RealtimeChannel(host, 'chat:room', 'rt1:chat:room', undefined);
+  return RealtimeChannel.create(host, 'chat:room', 'rt1:chat:room', undefined);
 }
 
 function clientChannel(host: ChannelHost) {
   const options: ChannelSubscription = { data: undefined, presence: false, token: undefined };
-  return new RealtimeChannel(host, 'chat:room', 'rt1:chat:room', options);
+  return RealtimeChannel.create(host, 'chat:room', 'rt1:chat:room', options);
 }
 
 function record(channel: RealtimeChannel) {
@@ -80,6 +80,18 @@ describe('RealtimeChannel — the reconnect rule', () => {
       ['state', { members: 3 }, { channel: 'chat:room', resubscribed: true }],
       ['state', undefined, { channel: 'chat:room', resubscribed: true }],
     ]);
+  });
+});
+
+describe('RealtimeChannel — listeners that end the channel', () => {
+  it('gives no subscribed event after a state listener unsubscribed', () => {
+    const channel = clientChannel(hostWith().host);
+    const events = record(channel);
+    channel.on('state', () => channel.unsubscribe());
+
+    channel.handleSubscribed(joined);
+
+    expect(events.map(([event]) => event)).toEqual(['state', 'unsubscribed']);
   });
 });
 
@@ -180,6 +192,17 @@ describe('RealtimeChannel — sending', () => {
 
     await expect(disconnected.send('x')).rejects.toMatchObject({ code: 'DISCONNECTED' });
     await expect(waiting.send('x', { attempts: 1 })).rejects.toMatchObject({ code: 'TIMEOUT' });
+  });
+
+  it('fails a send waiting for the subscription at once when the client disconnects', async () => {
+    const channel = serverChannel(hostWith({ status: 2 }, { timeout: 60000 }).host);
+    const started = Date.now();
+
+    const sending = channel.send('x');
+    channel.handleClientDisconnected();
+
+    await expect(sending).rejects.toMatchObject({ code: 'DISCONNECTED' });
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 
   it('answers an accepted message with the publication that carries its id', async () => {

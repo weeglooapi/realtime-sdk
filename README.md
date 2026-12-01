@@ -94,7 +94,7 @@ The namespace's access policy decides:
 | `Personal` | `realtime.subscribe('inbox:' + realtime.userId)` after `connect()` — the name after the prefix must be the connection's user id |
 | `Token` | `realtime.subscribe('match:42', { subscriptionToken: true })` — the SDK asks Weegloo for a subscription token, which runs the namespace's access Script. Pass what the Script reads with `subscriptionToken: { accessData: { inviteCode } }` |
 
-Channels of one namespace subscribed together with the same `accessData` share one token request (up to 20 channels), so the access Script runs once for them. A channel the Script does not allow ends with `unsubscribed` code `1` and `error.code === 'FORBIDDEN'`.
+Channels of one namespace with the same `accessData` share token requests (up to 20 channels a request): a request also covers the other channels of the group, which then use that token when theirs runs out. So the access Script runs about once per group, not once per channel. A channel the Script does not allow ends with `unsubscribed` code `1` and `error.code === 'FORBIDDEN'`.
 
 A subscription token lasts as long as a connection token (10 minutes), and the SDK gets a new one before it runs out. So the access Script runs again with the same `accessData` about every 10 minutes per subscription, counted in the Organization's Script executions. Write it to give the same answer for the same data: check membership rather than use up a one-time code.
 
@@ -112,7 +112,9 @@ The channel's handler can also refuse a subscriber (`unsubscribed` code `403`, `
 
 Each message has an id: a UUID, or your own `messageId` (at most 128 bytes), which must be unique for the user across tabs and devices — the channel takes a repeated id of the same user as a duplicate. The SDK sends the same message again, with the same id, when no answer comes in time, when the connection drops while sending, and when the channel is `BUSY`; 3 tries by default (`attempts`). Publications that answer a message carry its id as `context.messageId` in the `message` event, so the sender can tell its own message apart.
 
-In a **tick-mode** channel, a message is `accepted` at once and processed on the next tick; what it caused comes as `message` events. A handler can tie a result to the message (the built-in `chat-room` and `relay` do). Then `{ waitForResult: true }` makes `send()` wait for that publication, give it as `publication`, and send the message again when none comes in `resultTimeout` (2 s). Leave it off for handlers that answer with a state per tick: there the resend could be processed again in a busy channel, since a channel remembers only its last 128 message ids.
+A channel remembers the last 128 message ids it processed. A message sent again after more than that many other messages went through the channel is processed again; this can happen when an answer was lost in a busy channel.
+
+In a **tick-mode** channel, a message is `accepted` at once and processed on the next tick; what it caused comes as `message` events. A handler can tie a result to the message (the built-in `chat-room` and `relay` do). Then `{ waitForResult: true }` makes `send()` wait for that publication, give it as `publication`, and send the message again when none comes in `resultTimeout` (2 s). The publication is matched by id alone, so ids must also be unique across users (the SDK's UUIDs are). Leave it off for handlers that answer with a state per tick: every message would be sent twice.
 
 One connection may send 50 messages a second (bursts of 100). For input sampled on every frame, send the latest state at a fixed rate instead. Handle every `send()` promise: one rejected with nobody awaiting it is an unhandled rejection.
 
@@ -150,7 +152,8 @@ realtime.on('serverSubscribed', (match) => {
 | `code` | Why |
 |---|---|
 | `0` | `disconnect()` |
-| `1` | The Weegloo token was refused (`error.code`: `UNAUTHORIZED`, `FORBIDDEN` — no permission, the Organization's Realtime is suspended or over its monthly messages — or `NOT_FOUND`) |
+| `1` | Connecting cannot work: the Weegloo token was refused (`error.code`: `UNAUTHORIZED`, `FORBIDDEN` — no permission, the Organization's Realtime is suspended or over its monthly messages — or `NOT_FOUND`), or the setup is wrong (`BAD_REQUEST`, such as no WebSocket on Node.js 20) |
+| `3` | The client sent the gateway more than one WebSocket message holds (64 KB). This happens on reconnecting with many subscriptions carrying large `data` or subscription tokens, and it happens again on `connect()`: subscribe to fewer channels |
 | `3500` | The gateway refused the connection token |
 | `3503` | The Realtime was turned off or deleted, or the Organization was suspended |
 | `3504` | The Organization has as many connections as its plan allows |
@@ -191,7 +194,7 @@ const { clients, users } = await room.presenceStats();
 | `fetch` | Default: the global `fetch` |
 | `timeout` | Answer timeout in ms, at least and by default 5000 |
 | `forceFloat32` | Encode fractional numbers as 32-bit floats (smaller game updates) |
-| `debug` | Log the protocol traffic |
+| `debug` | Log the protocol traffic. The log holds the connection token, valid for 10 minutes: do not share it |
 
 Methods: `connect()`, `disconnect()`, `subscribe(name, { data, presence, subscriptionToken })`, `channel(name)`, `channels()`, `send(name, data, options)`. Properties: `status` (`'disconnected' | 'connecting' | 'connected'`), `userId`. Events: `connecting`, `connected` (`{ clientId, userId }`), `disconnected`, `serverSubscribed`, `error` (problems the SDK retries; for logging).
 

@@ -2,20 +2,24 @@ import { UnauthorizedError } from 'centrifuge/build/protobuf';
 import { describe, expect, it, vi } from 'vitest';
 
 import { RealtimeError } from '../../src/errors';
-import { SubscriptionTokenBatcher } from '../../src/subscription-tokens';
+import { SubscriptionTokenBatcher, tokenGroupOf } from '../../src/subscription-tokens';
 import type { SubscriptionToken, TokenClient } from '../../src/token-client';
 
-function batcherWith(answer: (channels: string[], data: unknown) => Promise<SubscriptionToken>) {
+function batcherWith(answer: (channels: string[], data: unknown) => Promise<SubscriptionToken>, members: Record<string, string[]> = {}) {
   const createSubscriptionToken = vi.fn(answer);
   const refusals: Array<[string, RealtimeError]> = [];
-  const batcher = new SubscriptionTokenBatcher({ createSubscriptionToken } as unknown as TokenClient, (channel, error) => refusals.push([channel, error]));
+  const batcher = new SubscriptionTokenBatcher(
+    { createSubscriptionToken } as unknown as TokenClient,
+    (channel, error) => refusals.push([channel, error]),
+    (group) => members[group] ?? [],
+  );
   return { batcher, createSubscriptionToken, refusals };
 }
 
-const allowAll = async (channels: string[]): Promise<SubscriptionToken> => ({ token: `token-of-${channels.join(',')}`, expiresAt: new Date(), channels });
+const allowAll = async (channels: string[]): Promise<SubscriptionToken> => ({ token: `token-of-${channels.join(',')}`, channels });
 
 describe('SubscriptionTokenBatcher', () => {
-  it('asks once for the channels wanted in the same turn', async () => {
+  it('asks once for the channels of a group wanted in the same turn', async () => {
     const { batcher, createSubscriptionToken } = batcherWith(allowAll);
 
     const tokens = await Promise.all(['room:a', 'room:b', 'room:c'].map((channel) => batcher.request(channel, undefined)));
@@ -48,6 +52,24 @@ describe('SubscriptionTokenBatcher', () => {
     expect(typo.status === 'rejected' && typo.reason).toBeInstanceOf(UnauthorizedError);
   });
 
+  it('covers the group\'s other channels and hands them the token once, as when their tokens run out one after another', async () => {
+    const group = tokenGroupOf('room:a', undefined);
+    const { batcher, createSubscriptionToken } = batcherWith(allowAll, { [group]: ['room:a', 'room:b', 'room:c'] });
+
+    const first = await batcher.request('room:a', undefined);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const second = await batcher.request('room:b', undefined);
+    const third = await batcher.request('room:c', undefined);
+    const again = await batcher.request('room:b', undefined);
+
+    expect(createSubscriptionToken.mock.calls.map(([channels]) => channels)).toEqual([
+      ['room:a', 'room:b', 'room:c'],
+      ['room:b', 'room:a', 'room:c'],
+    ]);
+    expect([second, third]).toEqual([first, first]);
+    expect(again).toBe('token-of-room:b,room:a,room:c');
+  });
+
   it('asks at 20 channels without waiting, and names a channel asked twice once', async () => {
     const { batcher, createSubscriptionToken } = batcherWith(allowAll);
     const channels = Array.from({ length: 21 }, (_, i) => `room:${i}`);
@@ -58,7 +80,7 @@ describe('SubscriptionTokenBatcher', () => {
   });
 
   it('refuses as unauthorized the channels the access Script left out', async () => {
-    const { batcher, refusals } = batcherWith(async () => ({ token: 't', expiresAt: new Date(), channels: ['room:a'] }));
+    const { batcher, refusals } = batcherWith(async () => ({ token: 't', channels: ['room:a'] }));
 
     const [allowed, refused] = await Promise.allSettled([batcher.request('room:a', undefined), batcher.request('room:b', undefined)]);
 

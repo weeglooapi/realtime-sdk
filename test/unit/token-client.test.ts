@@ -26,7 +26,7 @@ describe('TokenClient', () => {
 
     const token = await client.createConnectionToken();
 
-    expect(token).toEqual({ token: 't', expiresAt: new Date('2026-12-01T10:00:00.000Z'), endpoint: 'wss://cell/connection/websocket', subject: undefined });
+    expect(token).toEqual({ token: 't', endpoint: 'wss://cell/connection/websocket', subject: undefined });
     const [url, init] = fetch.mock.calls[0]!;
     expect(url).toBe('https://realtime.example/v1/spaces/space1/realtimes/rt1/tokens');
     expect(init.method).toBe('POST');
@@ -34,10 +34,23 @@ describe('TokenClient', () => {
     expect(init.headers).toEqual({ Authorization: 'Bearer member-token' });
   });
 
-  it('reads an expiry given as epoch milliseconds', async () => {
-    const { client } = clientWith(() => json({ token: 't', expiresAt: 1764583200000, endpoint: 'wss://cell' }));
+  it('reads the subject of the connection token as the connection user id', async () => {
+    const payload = Buffer.from(JSON.stringify({ sub: 'member-가', exp: 1 })).toString('base64url');
+    const { client } = clientWith(() => json({ token: `e30.${payload}.sig`, endpoint: 'wss://cell' }));
 
-    expect((await client.createConnectionToken()).expiresAt.getTime()).toBe(1764583200000);
+    expect((await client.createConnectionToken()).subject).toBe('member-가');
+  });
+
+  it('gives up on an answer whose body stops coming, and on a getToken that does not answer', async () => {
+    const stalled = clientWith(
+      (_, init) =>
+        new Response(new ReadableStream({ start: (controller) => init.signal?.addEventListener('abort', () => controller.error(new Error('aborted'))) }), { status: 200 }),
+      { timeout: 30 },
+    );
+    const silent = clientWith(() => json({}), { getToken: () => new Promise<string>(() => undefined), timeout: 30 });
+
+    await expect(stalled.client.createConnectionToken()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await expect(silent.client.createConnectionToken()).rejects.toMatchObject({ code: 'UNAVAILABLE', retryable: true });
   });
 
   it('asks for subscription tokens with the channels and the access data as JSON', async () => {
