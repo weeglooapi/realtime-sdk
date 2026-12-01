@@ -28,6 +28,28 @@ describe('PayloadCodec', () => {
     expect(codec.encode(0.5).length).toBe(9);
   });
 
+  it('refuses declared lengths longer than the bytes before the decoder allocates for them', () => {
+    const bomb = new Uint8Array(6000);
+    for (let i = 0; i < bomb.length; i += 3) bomb.set([0xdc, 0xff, 0xff], i);
+    const before = process.memoryUsage().heapUsed;
+
+    expect(() => codec.decode(bomb)).toThrowError(expect.objectContaining({ code: 'DECODE_FAILED' }));
+    expect(process.memoryUsage().heapUsed - before).toBeLessThan(50e6);
+    for (const bytes of [[0x92, 0x01], [0x01, 0x02], [0xa5, 0x61], [0xdd, 0xff, 0xff, 0xff, 0xff], [0xc6, 0xff, 0xff, 0xff, 0xff], [0xdf, 0, 0, 0, 1, 0x01]]) {
+      expect(() => codec.decode(Uint8Array.from(bytes)), String(bytes)).toThrowError(expect.objectContaining({ code: 'DECODE_FAILED' }));
+    }
+  });
+
+  it('reads every kind of value it refuses nothing of', () => {
+    const values = [null, true, false, 0, 127, -1, -32, -33, 255, 65535, 2 ** 32, -(2 ** 40), 0.5, 1.25e300, 'é'.repeat(40), 'x'.repeat(300), 'y'.repeat(70000),
+      new Uint8Array(10), new Uint8Array(300), new Uint8Array(70000), [], [1, [2, [3]]], Array.from({ length: 70000 }, () => 1),
+      { a: 1, b: { c: [1, 2] } }, Object.fromEntries(Array.from({ length: 70000 }, (_, i) => [`k${i}`, i])), new Date(0), new Date(2 ** 33 * 1000), new Date(1234.5)];
+
+    for (const value of values) {
+      expect(codec.decode(codec.encode(value))).toEqual(value);
+    }
+  });
+
   it('fails with DECODE_FAILED on bytes that are not MessagePack', () => {
     expect(() => codec.decode(new Uint8Array([0xc1]))).toThrowError(expect.objectContaining({ code: 'DECODE_FAILED' }));
   });
