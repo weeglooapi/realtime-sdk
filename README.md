@@ -1,0 +1,213 @@
+# weegloo-realtime
+
+**Chat rooms, live cursors and small multiplayer games on a Weegloo Realtime, from the browser or Node.js.** The SDK connects with a signed-in member's token or a SpaceAccessToken, joins channels, sends messages to the channel's handler, and keeps the app's view of each channel right across reconnects.
+
+It is a thin layer over [centrifuge-js](https://github.com/centrifugal/centrifuge-js) (the WebSocket client of the engine's gateway) that adds what Weegloo needs on top: the token exchange, subscription tokens, MessagePack payloads, message ids with safe resends, and the reconnect rule for channel state.
+
+---
+
+## Install
+
+```bash
+npm install weegloo-realtime
+```
+
+```js
+import { WeeglooRealtime } from 'weegloo-realtime';
+```
+
+Without a bundler (a static site on Weegloo WebHosting), serve `dist/weegloo-realtime.min.js` from the package with your site. It defines the global `WeeglooRealtime`. To pin a build, use `dist/weegloo-realtime.<hash>.min.js` with the `integrity` value from `dist/manifest.json`.
+
+Node.js 22+ works as is. On Node.js 20, pass a WebSocket: `new WeeglooRealtime({ ..., websocket: WebSocket })` with `import WebSocket from 'ws'`.
+
+---
+
+## A chat room
+
+```js
+import WeeglooServiceLogin from 'weegloo-service-user';
+import { WeeglooRealtime } from 'weegloo-realtime';
+
+const auth = WeeglooServiceLogin.init({ spaceId: SPACE_ID, provider: 'google' });
+
+const realtime = new WeeglooRealtime({
+  spaceId: SPACE_ID,
+  realtimeId: REALTIME_ID,
+  getToken: () => auth.getAccessToken(), // the member's token; a SpaceAccessToken works too: `token: 'SPCAT...'`
+});
+
+const room = realtime.subscribe('chat:lobby', { presence: true });
+
+let lines = [];
+room.on('state', (recent) => {
+  lines = recent ?? []; // the handler's join data: REPLACE what you had
+  render(lines);
+});
+room.on('message', (line) => {
+  lines.push(line); // { u: userId, t: text, at: ms } — live and recovered lines, in order
+  render(lines);
+});
+room.on('join', (member) => showJoined(member.userId));
+room.on('unsubscribed', ({ code, reason }) => showLeftRoom(code, reason));
+
+await realtime.connect();
+
+document.querySelector('form').onsubmit = async (event) => {
+  event.preventDefault();
+  try {
+    const result = await room.send({ t: input.value }); // the line shows up when it comes back as a 'message'
+    if (result.reply?.e) showError(result.reply.e); // the room refused it: 'format' | 'length' | 'banned' | 'flood'
+  } catch (error) {
+    showError(error.code); // e.g. 'BUSY', 'RATE_LIMITED', 'DISCONNECTED'
+  }
+};
+```
+
+The channel's handler decides what a subscriber gets on joining, what a message does and who receives what. This example uses the built-in `chat-room` handler: it takes `{ t: text }`, broadcasts `{ u: userId, t: text, at: ms }` to the room, answers a refused line with `{ e: reason }`, and gives a joining subscriber the recent lines, oldest first.
+
+---
+
+## The rules that matter
+
+### State replaces, messages add
+
+A channel emits two kinds of data:
+
+| Event | What it is | What the app does |
+|---|---|---|
+| `state` | The handler's join data, such as the current state of a room | **Replace** everything it built for the channel |
+| `message` | A publication of the channel, live or recovered after a reconnect | **Add** it on top |
+
+`state` comes on the first subscription and again whenever the SDK could not recover what was missed — after a reconnect to a channel without recovery, after a gap too old to recover, after the server dropped the connection's session (code 3014). When a reconnect recovers every missed message, there is no new `state`: the missed messages arrive as `message` events, in order. Handling `state` as "replace" and `message` as "add" is all it takes to stay correct; adding the join data to what the app had would show messages twice.
+
+### Channel names
+
+`prefix:name`, where `prefix` is a namespace of the Realtime (lowercase letter first, then lowercase letters, digits, `_`, `-`; 2–32 characters) and `name` is up to 128 letters, digits and `_ - . : @ =`. Names are case-sensitive and ASCII only. The SDK refuses other names with `INVALID_CHANNEL`.
+
+### Who may join
+
+The namespace's access policy decides:
+
+| Policy | Subscribe with |
+|---|---|
+| `Public` | `realtime.subscribe('chat:lobby')` |
+| `Personal` | `realtime.subscribe('inbox:' + myUserId)` — the name after the prefix must be the caller's id |
+| `Token` | `realtime.subscribe('match:42', { subscriptionToken: true })` — the SDK asks Weegloo for a subscription token, which runs the namespace's access Script. Pass what the Script reads with `subscriptionToken: { data: { inviteCode } }` |
+
+Channels subscribed together with the same `data` share one token request (up to 20 channels), so the access Script runs once for them. A channel the Script does not allow ends with `unsubscribed` code `1` and `error.code === 'FORBIDDEN'`.
+
+The channel's handler can also refuse a subscriber (`unsubscribed` code `403`, `reason` such as `forbidden`, `kicked`, `full`).
+
+### Sending and what comes back
+
+`send(data)` resolves with what the channel did:
+
+| `status` | Meaning |
+|---|---|
+| `done` | Processed. `reply` is the handler's answer: its reply in immediate mode, or the publication that answered the message in tick mode |
+| `duplicate` | A message with this id was already processed or accepted — treat it as sent |
+| `accepted` | Tick mode only: queued for the next tick and no answer came (or `waitForResult: false`) |
+
+Each message has an id (a UUID unless you pass `messageId`). The SDK sends the same message again — with the same id, so the channel processes it once — when no answer comes in time, when the connection drops while sending, and when the channel is `BUSY`; 3 tries by default (`attempts`). Publications that answer a message carry its id as `context.messageId` in the `message` event, so the sender can tell its own message apart.
+
+In a **tick-mode** channel, a message is accepted at once and processed on the next tick; its result is a publication. The SDK waits for the publication that carries the message's id (`resultTimeout`, 2 s by default) and sends the message again if none comes. For inputs sent every tick that the handler does not answer one by one, pass `{ waitForResult: false }` to resolve as soon as the message is accepted.
+
+Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY`, `RATE_LIMITED` (more than 50 sends a second on one connection), `TOO_LARGE` (over the Organization's message size, or over 64 KB), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
+
+### Channels the server puts you in
+
+A channel's handler can put a user in another channel — matchmaking moving players into a match, for example. The SDK gives such a channel through `serverSubscribed`; add its listeners in the callback, and its first `state` follows:
+
+```js
+realtime.on('serverSubscribed', (match) => {
+  match.on('state', startMatch);
+  match.on('message', applyMove);
+  match.on('unsubscribed', endMatch);
+});
+```
+
+`channel.serverSide` is `true` for these. You can send to them like any channel, but only the server can take the connection out (`unsubscribe()` throws `SERVER_SUBSCRIPTION`).
+
+### When a channel ends
+
+`unsubscribed` is final: the SDK does not subscribe again, and the channel object is done. Subscribe again for a new one.
+
+| `code` | Why |
+|---|---|
+| `0` | `unsubscribe()` |
+| `1` | No subscription token: the access Script refused, or the caller lost access (see `error`) |
+| `403` | The channel refused the subscription (`reason`) |
+| `2000` | The server took the connection out of the channel, such as a kick by the handler or the Space's admin |
+
+### Connection
+
+`connect()` resolves once connected; the SDK then reconnects on its own until `disconnect()` or a final refusal. `disconnected` tells why it stopped:
+
+| `code` | Why |
+|---|---|
+| `0` | `disconnect()` |
+| `1` | The Weegloo token was refused (`error.code`: `UNAUTHORIZED`, `FORBIDDEN` — no permission, the Organization's Realtime is suspended or over its monthly messages — or `NOT_FOUND`) |
+| `3500` | The gateway refused the connection token |
+| `3503` | The Realtime was turned off or deleted, or the Organization was suspended |
+| `3504` | The Organization has as many connections as its plan allows |
+
+`getToken` is called whenever a new token is needed: to connect, every few minutes before the connection token expires, and when the server drops the session because the member's access changed. Return the member's current access token; return nothing to stop as unauthorized. A failed call (throwing) is retried.
+
+---
+
+## Presence
+
+In namespaces with `Visible` presence:
+
+```js
+const room = realtime.subscribe('chat:lobby', { presence: true }); // join and leave events
+room.on('join', ({ userId, clientId }) => {});
+room.on('leave', ({ userId, clientId }) => {});
+const members = await room.presence();            // [{ userId, clientId }]
+const { clients, users } = await room.presenceStats();
+```
+
+`Hidden` presence gives only `presenceStats()`; `Off` gives neither (`FORBIDDEN`).
+
+---
+
+## API
+
+### `new WeeglooRealtime(options)`
+
+| Option | |
+|---|---|
+| `spaceId`, `realtimeId` | Required |
+| `getToken` | `() => string \| null \| Promise<…>`: a member's access token or a SpaceAccessToken |
+| `token` | A fixed token (SpaceAccessToken) in place of `getToken` |
+| `baseUrl` | Default `https://realtime.weegloo.com` |
+| `websocket` | WebSocket constructor where there is none (Node.js 20) |
+| `fetch` | Default: the global `fetch` |
+| `timeout` | Answer timeout in ms, at least and by default 5000 |
+| `forceFloat32` | Encode fractional numbers as 32-bit floats (smaller game updates) |
+| `debug` | Log the protocol traffic |
+
+Methods: `connect()`, `disconnect()`, `subscribe(name, { data, presence, subscriptionToken })`, `channel(name)`, `channels()`, `send(name, data, options)`. Property `state`: `'disconnected' | 'connecting' | 'connected'`. Events: `connecting`, `connected`, `disconnected`, `serverSubscribed`, `error` (problems the SDK retries; for logging).
+
+### `RealtimeChannel`
+
+Methods: `send(data, { messageId, attempts, waitForResult, resultTimeout })`, `presence()`, `presenceStats()`, `unsubscribe()`. Properties: `name`, `state` (`'subscribing' | 'subscribed' | 'unsubscribed'`), `serverSide`. Events: `state`, `message`, `join`, `leave`, `subscribing`, `subscribed` (`{ recovered }`), `unsubscribed`, `error`.
+
+`on(event, listener)` returns a function that removes the listener. A listener that throws does not break the SDK; the error is rethrown outside it, where the runtime reports uncaught errors.
+
+### Data
+
+Values go over the wire as MessagePack: objects, arrays, strings, numbers, booleans, `null`, `Uint8Array` and `Date`. `undefined` properties are left out, as in JSON. The subscription's `data` is at most 4 KiB.
+
+---
+
+## Development
+
+```bash
+npm install
+npm run build      # dist/: ESM, CommonJS, the <script> build, manifest.json, type declarations
+npm test           # unit tests
+npm run test:e2e   # end-to-end tests against a fake gateway; needs Go (GO_BINARY or go on PATH)
+```
+
+The fake gateway (`test/e2e/fake-gateway`) runs the gateway's client-facing contract on the same centrifuge server library and serves the Realtime token API. Keep it in step with the gateway when the contract changes.
