@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 
 import { encode } from '@msgpack/msgpack';
+import type { StreamPosition } from 'centrifuge/build/protobuf';
 import protobuf from 'protobufjs';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RealtimeChannel, type ChannelHost, type ChannelSubscription, type MessageContext } from '../../src/channel';
 import { PayloadCodec } from '../../src/codec';
@@ -104,6 +105,160 @@ describe('RealtimeChannel — the reconnect rule', () => {
       ['state', { members: 3 }, { channel: 'chat:room', resubscribed: true }],
       ['state', undefined, { channel: 'chat:room', resubscribed: true }],
     ]);
+  });
+});
+
+/** A server-side channel subscribed at offset 5 of epoch e1, then given the messages at 6 and 7. */
+function serverChannelAt7(host: ChannelHost) {
+  const channel = serverChannel(host);
+  channel.handleSubscribed({ ...joined, streamPosition: { offset: 5, epoch: 'e1' } });
+  channel.handlePublication({ data: encode('a'), offset: 6 });
+  channel.handlePublication({ data: encode('b'), offset: 7 });
+  return channel;
+}
+
+/** The subscribe push that follows a resync, as centrifuge-js gives it: never a recovery. */
+function resubscribedAt(streamPosition: StreamPosition | undefined) {
+  return { wasRecovering: false, recovered: false, data: encode({ members: 9 }), streamPosition };
+}
+
+describe('RealtimeChannel — a server-side resync', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('keeps the channel and its state when the subscription after the resync continues the stream', () => {
+    const { host, released } = hostWith();
+    const channel = serverChannelAt7(host);
+    const events = record(channel);
+
+    channel.handleServerUnsubscribed('resync', 2500);
+    expect(channel.status).toBe('subscribing');
+    channel.handleSubscribed(resubscribedAt({ offset: 7, epoch: 'e1' }));
+    channel.handlePublication({ data: encode('c'), offset: 8 });
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['subscribed', { channel: 'chat:room', recovered: true }],
+      ['message', 'c', { channel: 'chat:room', offset: 8 }],
+    ]);
+    expect(channel.joinData).toEqual({ members: 2 });
+    expect(released).toEqual([]);
+  });
+
+  it.each([
+    ['after a gap', { offset: 12, epoch: 'e1' }],
+    ['in another epoch', { offset: 7, epoch: 'e2' }],
+    ['before the latest message', { offset: 6, epoch: 'e1' }],
+    ['without a position', { offset: 0, epoch: '' }],
+    ['without a stream position', undefined],
+  ])('rebuilds the state from the join data before the messages when the subscription after the resync starts %s', (_, position) => {
+    const channel = serverChannelAt7(hostWith().host);
+    const events = record(channel);
+
+    channel.handleServerUnsubscribed('resync', 2500);
+    channel.handleSubscribed(resubscribedAt(position));
+    channel.handlePublication({ data: encode('c') });
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['state', { members: 9 }, { channel: 'chat:room', resubscribed: true }],
+      ['subscribed', { channel: 'chat:room', recovered: false }],
+      ['message', 'c', { channel: 'chat:room' }],
+    ]);
+    expect(channel.joinData).toEqual({ members: 9 });
+  });
+
+  it('rebuilds the state of a channel without positions at every resync', () => {
+    const channel = serverChannel(hostWith().host);
+    channel.handleSubscribed({ ...joined, streamPosition: { offset: 0, epoch: '' } });
+    channel.handlePublication({ data: encode('a') });
+    const events = record(channel);
+
+    channel.handleServerUnsubscribed('resync', 2500);
+    channel.handleSubscribed(resubscribedAt({ offset: 0, epoch: '' }));
+
+    expect(events.map(([event]) => event)).toEqual(['subscribing', 'state', 'subscribed']);
+    expect(channel.joinData).toEqual({ members: 9 });
+  });
+
+  it('continues from where the latest subscription and messages left the stream', () => {
+    const channel = serverChannelAt7(hostWith().host);
+    channel.handleServerUnsubscribed('resync', 2500);
+    channel.handleSubscribed(resubscribedAt({ offset: 20, epoch: 'e2' }));
+    channel.handlePublication({ data: encode('c'), offset: 21 });
+    const events = record(channel);
+
+    channel.handleServerUnsubscribed('resync', 2500);
+    channel.handleSubscribed(resubscribedAt({ offset: 21, epoch: 'e2' }));
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['subscribed', { channel: 'chat:room', recovered: true }],
+    ]);
+  });
+
+  it('holds a send during the resync and sends it once the channel is subscribed again', async () => {
+    const { host, rpc } = hostWith({ status: 2 });
+    const channel = serverChannelAt7(host);
+
+    channel.handleServerUnsubscribed('resync', 2500);
+    const sending = channel.send('x');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(rpc).not.toHaveBeenCalled();
+    channel.handleSubscribed(resubscribedAt({ offset: 7, epoch: 'e1' }));
+
+    await expect(sending).resolves.toMatchObject({ status: 'done' });
+  });
+
+  it('ends the channel with 2500 when no subscription follows the resync within 10 s', () => {
+    vi.useFakeTimers();
+    const { host, released } = hostWith();
+    const channel = serverChannelAt7(host);
+    const events = record(channel);
+
+    channel.handleServerUnsubscribed('resync', 2500);
+    vi.advanceTimersByTime(9_999);
+    expect(channel.status).toBe('subscribing');
+    expect(released).toEqual([]);
+    vi.advanceTimersByTime(1);
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['unsubscribed', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+    ]);
+    expect(channel.status).toBe('unsubscribed');
+    expect(released).toEqual([channel]);
+  });
+
+  it('stops waiting once the subscription after the resync came', () => {
+    vi.useFakeTimers();
+    const { host, released } = hostWith();
+    const channel = serverChannelAt7(host);
+    const events = record(channel);
+
+    channel.handleServerUnsubscribed('resync', 2500);
+    vi.advanceTimersByTime(9_000);
+    channel.handleSubscribed(resubscribedAt({ offset: 7, epoch: 'e1' }));
+    vi.advanceTimersByTime(60_000);
+
+    expect(events.map(([event]) => event)).toEqual(['subscribing', 'subscribed']);
+    expect(channel.status).toBe('subscribed');
+    expect(released).toEqual([]);
+  });
+
+  it.each([
+    [2000, 'kicked'],
+    [2100, 'namespace deleted'],
+  ])('ends the channel at once on any other code, such as %i', (code, reason) => {
+    const { host, released } = hostWith();
+    const channel = serverChannelAt7(host);
+    const events = record(channel);
+
+    channel.handleServerUnsubscribed(reason, code);
+
+    expect(events).toEqual([['unsubscribed', { channel: 'chat:room', code, reason }]]);
+    expect(released).toEqual([channel]);
   });
 });
 

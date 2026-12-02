@@ -213,7 +213,7 @@ A channel emits two kinds of data:
 | `state` | The handler's join data, such as the current state of a room | **Replace** everything it built for the channel |
 | `message` | A publication of the channel, live or recovered after a reconnect | **Add** it on top |
 
-`state` comes on the first subscription and again whenever the SDK could not recover what was missed — after a reconnect to a channel without recovery, after a gap too old to recover, after the server dropped the connection's session (code 3014). When a reconnect recovers every missed message, there is no new `state`: the missed messages arrive as `message` events, in order. Handling `state` as "replace" and `message` as "add" is all it takes to stay correct; adding the join data to what the app had would show messages twice.
+`state` comes on the first subscription and again whenever the SDK could not recover what was missed — after a reconnect to a channel without recovery, after a gap too old to recover, after the server dropped the connection's session (code 3014), after a resync that could not pick up where the channel was (code 2500, see [When a channel ends](#when-a-channel-ends)). When a reconnect or a resync recovers every missed message, there is no new `state`: the missed messages arrive as `message` events, in order. Messages that come with a subscription always follow its `state`. Handling `state` as "replace" and `message` as "add" is all it takes to stay correct; adding the join data to what the app had would show messages twice.
 
 ### Channel names
 
@@ -283,6 +283,9 @@ realtime.on('serverSubscribed', (match) => {
 | `403` | The channel refused the subscription (`reason`) |
 | `2000` | The server took the connection out of the channel, such as a kick by the handler or the Space's admin |
 | `2100` | The channel's namespace was deleted, or made again under the same name (`reason`: `namespace deleted`) |
+| `2500` | A channel the server put you in was resynced, and the server did not put the connection back in it within 10 seconds |
+
+A `subscribing` event with code `2500` is a resync, not an end: the server takes the connection out of the channel and puts it back in at once, which it does when it cannot vouch that the connection got every message in order — after the channel's server restarted, for example. The channel object, its listeners and its state stay. After `subscribing` comes `subscribed`: with `recovered: true` and no `state` when the new subscription picks up where the channel was, or after a `state` with the new join data (replace) when it does not. The messages that came with the subscription follow as `message` events, in order. A client-side channel subscribes again by itself; a server-side channel waits for the server and ends with `2500` only when the server does not put the connection back within 10 seconds.
 
 While a namespace is being replaced, or while a channel cannot take a join for a moment (it is moving to another server, or the store that keeps its state does not answer), joining fails for a moment: the channel reports an `error` (`UNAVAILABLE`, `reason` `namespace changed` or `busy`) and the SDK subscribes again by itself.
 

@@ -3,6 +3,7 @@ import type {
   Centrifuge,
   ClientInfo,
   PublicationContext,
+  StreamPosition,
   SubscribedContext as CentrifugeSubscribedContext,
   Subscription,
   SubscriptionErrorContext,
@@ -71,7 +72,8 @@ export interface UnsubscribedContext {
   /**
    * 0: `unsubscribe()`. 1: no subscription token (see `error`). 403: the channel refused the subscription (`reason`, such as
    * `forbidden`, `kicked`, `full`). 2000: the server took the connection out of the channel (`reason` tells why when it did). 2100: the
-   * channel's namespace was deleted or made again under the same name. Others: the gateway's codes.
+   * channel's namespace was deleted or made again under the same name. 2500: the server was to subscribe the connection to a channel
+   * it put it in again (a resync) and did not within 10 s. Others: the gateway's codes.
    */
   code: number;
   reason: string;
@@ -89,7 +91,7 @@ export interface ChannelEvents {
   join: (member: Member) => void;
   /** A connection left. */
   leave: (member: Member) => void;
-  /** The subscription is being made again, such as after a reconnect. */
+  /** The subscription is being made again, such as after a reconnect or a resync (code 2500). */
   subscribing: (context: SubscribingContext) => void;
   /** The subscription is in place. */
   subscribed: (context: SubscribedContext) => void;
@@ -145,6 +147,10 @@ interface ResultSlot {
 }
 
 const SERVER_UNSUBSCRIBE_CODE = 2000;
+/** The code of a server-side unsubscribe the gateway follows by subscribing the connection to the channel again, in place. */
+const RESYNC_CODE = 2500;
+/** How long a server-side channel waits for the subscription that follows a resync. */
+const RESYNC_TIMEOUT_MS = 10000;
 const TRANSPORT_CLOSED_CODE = 1;
 /** The publication tag that holds the result tag of the message the publication answers. */
 const RESULT_TAG = 'mid';
@@ -164,6 +170,10 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
   private currentStatus: ChannelStatus = 'subscribing';
   private lastJoinData: unknown;
   private stateGiven = false;
+  /** Where the channel's stream was at the latest subscription and message: what a resync continues from. */
+  private streamOffset = 0;
+  private streamEpoch = '';
+  private resyncTimer: ReturnType<typeof setTimeout> | undefined;
   private subscription: Subscription | undefined;
   private tokenRefusal: RealtimeError | undefined;
   private readonly waiters = new Set<StatusWaiter>();
@@ -276,21 +286,29 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     this.emit('subscribing', { channel: this.name, code, reason });
   }
 
-  /** Gives the join data as state unless the subscription recovered every missed message. @internal */
-  handleSubscribed(context: Pick<CentrifugeSubscribedContext, 'wasRecovering' | 'recovered' | 'data'>): void {
+  /**
+   * Gives the join data as state unless the subscription recovered every missed message, or, after a resync, continues where the
+   * channel was. The messages that came with the subscription follow it. @internal
+   */
+  handleSubscribed(context: Pick<CentrifugeSubscribedContext, 'wasRecovering' | 'recovered' | 'data' | 'streamPosition'>): void {
+    const recovered = this.stopWaitingForResync() ? this.continuesAt(context.streamPosition) : context.wasRecovering && context.recovered;
     const resubscribed = this.stateGiven;
+    this.moveTo(context.streamPosition);
     this.setStatus('subscribed');
     this.tokenRefusal = undefined;
-    if (!(resubscribed && context.wasRecovering && context.recovered)) {
+    if (!(resubscribed && recovered)) {
       this.giveState(context.data, resubscribed);
     }
     if (this.currentStatus === 'subscribed') {
-      this.emit('subscribed', { channel: this.name, recovered: context.recovered });
+      this.emit('subscribed', { channel: this.name, recovered });
     }
   }
 
   /** @internal */
   handlePublication(context: Pick<PublicationContext, 'data' | 'offset' | 'tags'>): void {
+    if (context.offset !== undefined) {
+      this.streamOffset = context.offset;
+    }
     const resultTag = context.tags?.[RESULT_TAG] || undefined;
     const messageContext = messageContextOf(this.name, context.offset, this.sentMessageIdOf(resultTag));
     this.emitDecoded(context.data, (data) => {
@@ -314,6 +332,7 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     if (this.currentStatus === 'unsubscribed') {
       return;
     }
+    this.stopWaitingForResync();
     this.setStatus('unsubscribed');
     this.removeSubscription();
     this.host.release(this);
@@ -321,9 +340,16 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     this.emit('unsubscribed', error ? { channel: this.name, code, reason, error } : { channel: this.name, code, reason });
   }
 
-  /** Ends a server-side channel the server took the connection out of, with the gateway's code when it sent one. @internal */
+  /**
+   * Ends a server-side channel the server took the connection out of, with the gateway's code when it sent one. A resync keeps the
+   * channel for the subscription the gateway makes again in place. @internal
+   */
   handleServerUnsubscribed(reason = 'unsubscribed by the server', code = SERVER_UNSUBSCRIBE_CODE): void {
-    this.handleUnsubscribed(code, reason);
+    if (code === RESYNC_CODE) {
+      this.waitForResync(reason);
+    } else {
+      this.handleUnsubscribed(code, reason);
+    }
   }
 
   /** Fails the sends waiting for the subscription, which will not come while the client is disconnected. @internal */
@@ -342,6 +368,41 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
       this.lastJoinData = data;
       this.emit('state', data, { channel: this.name, resubscribed });
     });
+  }
+
+  /** Keeps the channel, its listeners and its state for the subscription that follows a resync, and ends it when none comes in time. */
+  private waitForResync(reason: string): void {
+    if (this.currentStatus === 'unsubscribed' || this.resyncTimer !== undefined) {
+      return;
+    }
+    this.resyncTimer = setTimeout(() => {
+      this.resyncTimer = undefined;
+      this.handleUnsubscribed(RESYNC_CODE, reason);
+    }, RESYNC_TIMEOUT_MS);
+    this.handleSubscribing(RESYNC_CODE, reason);
+  }
+
+  /** Stops waiting for the subscription that follows a resync; true when the channel was waiting for it. */
+  private stopWaitingForResync(): boolean {
+    if (this.resyncTimer === undefined) {
+      return false;
+    }
+    clearTimeout(this.resyncTimer);
+    this.resyncTimer = undefined;
+    return true;
+  }
+
+  /**
+   * Whether a subscription continues the channel's stream: it starts at a position of the same epoch and offset. The gateway starts a
+   * recovered subscription at the position it recovered from, so the messages it brings come right after it.
+   */
+  private continuesAt(position: StreamPosition | undefined): boolean {
+    return position !== undefined && position.offset !== 0 && position.offset === this.streamOffset && position.epoch === this.streamEpoch;
+  }
+
+  private moveTo(position: StreamPosition | undefined): void {
+    this.streamOffset = position?.offset ?? 0;
+    this.streamEpoch = position?.epoch ?? '';
   }
 
   /** Gets a subscription token, reporting a temporary failure with its details before centrifuge-js retries. */

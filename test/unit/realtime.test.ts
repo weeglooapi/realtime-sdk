@@ -1,6 +1,8 @@
+import { encode } from '@msgpack/msgpack';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { WeeglooRealtime, type RealtimeOptions } from '../../src';
+import { WeeglooRealtime, type RealtimeChannel, type RealtimeOptions } from '../../src';
+import { InMemoryGateway, publicationPush, serverUnsubscribePush, settled, subscribePush, unsubscribePush, type Fields } from './in-memory-gateway';
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
@@ -126,5 +128,210 @@ describe('WeeglooRealtime', () => {
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(realtime.status).toBe('disconnected');
     expect(events.map(([event]) => event)).toEqual(['connecting', 'disconnected']);
+  });
+});
+
+const ROOM = 'rt1:chat:room';
+const opened: WeeglooRealtime[] = [];
+
+/** A client that connects through the gateway. */
+function realtimeThrough(gateway: InMemoryGateway): WeeglooRealtime {
+  const realtime = realtimeWith(async () => json({ token: 't', endpoint: 'ws://gateway.test/connection/websocket' }), { websocket: gateway.WebSocket });
+  opened.push(realtime);
+  return realtime;
+}
+
+function disconnectAll(): void {
+  vi.useRealTimers();
+  for (const realtime of opened.splice(0)) {
+    realtime.disconnect();
+  }
+}
+
+function recordChannel(channel: RealtimeChannel) {
+  const events: Array<[string, ...unknown[]]> = [];
+  for (const event of ['state', 'message', 'subscribing', 'subscribed', 'unsubscribed', 'error'] as const) {
+    channel.on(event, (...args: unknown[]) => events.push([event, ...args]));
+  }
+  return events;
+}
+
+/** A client the gateway put in chat:room at offset 5 of epoch e1 with members 2, then gave the messages at 6 and 7. */
+async function inRoomAt7(gateway: InMemoryGateway) {
+  const realtime = realtimeThrough(gateway);
+  await realtime.connect();
+  await gateway.push(
+    subscribePush(ROOM, { offset: 5, epoch: 'e1' }, encode({ members: 2 })),
+    publicationPush(ROOM, encode('a'), 6),
+    publicationPush(ROOM, encode('b'), 7),
+  );
+  const channel = realtime.channel('chat:room');
+  if (!channel) {
+    throw new Error('the client is not in chat:room');
+  }
+  return { realtime, channel };
+}
+
+/** What the gateway writes to resync a server-side subscription: its ServerMessage, then the unsubscribe. */
+const resync = [serverUnsubscribePush(ROOM, 2500, 'resync'), unsubscribePush(ROOM, 2500, 'resync')];
+
+describe('WeeglooRealtime — a server-side resync', () => {
+  afterEach(disconnectAll);
+
+  it('keeps the channel and its state when the subscription after the resync continues the stream', async () => {
+    const gateway = new InMemoryGateway();
+    const { realtime, channel } = await inRoomAt7(gateway);
+    const events = recordChannel(channel);
+
+    await gateway.push(...resync);
+    expect(channel.status).toBe('subscribing');
+    expect(realtime.channels()).toEqual([channel]);
+    await gateway.push(subscribePush(ROOM, { offset: 7, epoch: 'e1' }, encode({ members: 9 })), publicationPush(ROOM, encode('c'), 8));
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['subscribed', { channel: 'chat:room', recovered: true }],
+      ['message', 'c', { channel: 'chat:room', offset: 8 }],
+    ]);
+    expect(channel.joinData).toEqual({ members: 2 });
+    expect(realtime.channels()).toEqual([channel]);
+  });
+
+  it('rebuilds the state from the join data before the messages when the subscription after the resync does not continue the stream', async () => {
+    const gateway = new InMemoryGateway();
+    const { channel } = await inRoomAt7(gateway);
+    const events = recordChannel(channel);
+
+    await gateway.push(
+      ...resync,
+      subscribePush(ROOM, { offset: 10, epoch: 'e1' }, encode({ members: 9 })),
+      publicationPush(ROOM, encode('k'), 11),
+      publicationPush(ROOM, encode('l'), 12),
+    );
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['state', { members: 9 }, { channel: 'chat:room', resubscribed: true }],
+      ['subscribed', { channel: 'chat:room', recovered: false }],
+      ['message', 'k', { channel: 'chat:room', offset: 11 }],
+      ['message', 'l', { channel: 'chat:room', offset: 12 }],
+    ]);
+    expect(channel.joinData).toEqual({ members: 9 });
+  });
+
+  it('ends the channel with 2500 when the gateway does not subscribe the connection again within 10 s', async () => {
+    const gateway = new InMemoryGateway();
+    const { realtime, channel } = await inRoomAt7(gateway);
+    const events = recordChannel(channel);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+
+    await gateway.push(...resync);
+    vi.advanceTimersByTime(9_999);
+    expect(realtime.channel('chat:room')).toBe(channel);
+    vi.advanceTimersByTime(1);
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['unsubscribed', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+    ]);
+    expect(realtime.channel('chat:room')).toBeUndefined();
+  });
+
+  it.each<[string, Fields[], { code: number; reason: string }]>([
+    ['a removal (2000)', [serverUnsubscribePush(ROOM, 2000, 'kicked'), unsubscribePush(ROOM, 2000, 'kicked')], { code: 2000, reason: 'kicked' }],
+    [
+      'a deleted namespace (2100)',
+      [serverUnsubscribePush(ROOM, 2100, 'namespace deleted'), unsubscribePush(ROOM, 2100, 'namespace deleted')],
+      { code: 2100, reason: 'namespace deleted' },
+    ],
+    ['an unsubscribe from a gateway that sends no code', [serverUnsubscribePush(ROOM, 0, 'kicked'), unsubscribePush(ROOM, 2000, 'kicked')], { code: 2000, reason: 'kicked' }],
+    ['an unsubscribe the gateway did not mark', [unsubscribePush(ROOM, 2500, 'resync failed')], { code: 2000, reason: 'unsubscribed by the server' }],
+  ])('ends the channel at once on %s', async (_, pushes, ended) => {
+    const gateway = new InMemoryGateway();
+    const { realtime, channel } = await inRoomAt7(gateway);
+    const events = recordChannel(channel);
+
+    await gateway.push(...pushes);
+
+    expect(events).toEqual([['unsubscribed', { channel: 'chat:room', ...ended }]]);
+    expect(realtime.channel('chat:room')).toBeUndefined();
+  });
+});
+
+describe('WeeglooRealtime — client-side subscriptions that bring messages', () => {
+  afterEach(disconnectAll);
+
+  /** A client subscribed to chat:room, whose subscribe commands the gateway answers with replies, in order. */
+  async function subscribedWith(gateway: InMemoryGateway, replies: Fields[]) {
+    gateway.onSubscribe = () => replies.shift() ?? {};
+    const realtime = realtimeThrough(gateway);
+    const channel = realtime.subscribe('chat:room');
+    const events = recordChannel(channel);
+    await realtime.connect();
+    await settled();
+    return { channel, events };
+  }
+
+  const at5 = { recoverable: true, positioned: true, epoch: 'e1', offset: 5, data: encode({ members: 2 }) };
+
+  it('keeps the join data of a new subscription and gives the messages it brings after it', async () => {
+    const { events } = await subscribedWith(new InMemoryGateway(), [
+      { ...at5, publications: [{ data: encode('a'), offset: 6 }, { data: encode('b'), offset: 7 }] },
+    ]);
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 0, reason: 'subscribe called' }],
+      ['state', { members: 2 }, { channel: 'chat:room', resubscribed: false }],
+      ['subscribed', { channel: 'chat:room', recovered: false }],
+      ['message', 'a', { channel: 'chat:room', offset: 6 }],
+      ['message', 'b', { channel: 'chat:room', offset: 7 }],
+    ]);
+  });
+
+  it.each([2500, 2999])('subscribes again on code %i, and gives the state from the join data before the messages when that could not recover', async (code) => {
+    const gateway = new InMemoryGateway();
+    const { channel, events } = await subscribedWith(gateway, [
+      at5,
+      {
+        ...at5,
+        offset: 10,
+        wasRecovering: true,
+        recovered: false,
+        data: encode({ members: 9 }),
+        publications: [{ data: encode('k'), offset: 11 }, { data: encode('l'), offset: 12 }],
+      },
+    ]);
+    events.length = 0;
+
+    await gateway.push(unsubscribePush(ROOM, code, 'resync'));
+
+    expect(gateway.subscribes()[1]).toMatchObject({ channel: ROOM, recover: true, offset: 5, epoch: 'e1' });
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code, reason: 'resync' }],
+      ['state', { members: 9 }, { channel: 'chat:room', resubscribed: true }],
+      ['subscribed', { channel: 'chat:room', recovered: false }],
+      ['message', 'k', { channel: 'chat:room', offset: 11 }],
+      ['message', 'l', { channel: 'chat:room', offset: 12 }],
+    ]);
+    expect(channel.joinData).toEqual({ members: 9 });
+  });
+
+  it('keeps the state when the subscription after a resync recovered', async () => {
+    const gateway = new InMemoryGateway();
+    const { channel, events } = await subscribedWith(gateway, [
+      at5,
+      { ...at5, wasRecovering: true, recovered: true, data: encode({ members: 9 }), publications: [{ data: encode('a'), offset: 6 }, { data: encode('b'), offset: 7 }] },
+    ]);
+    events.length = 0;
+
+    await gateway.push(unsubscribePush(ROOM, 2500, 'resync'));
+
+    expect(events).toEqual([
+      ['subscribing', { channel: 'chat:room', code: 2500, reason: 'resync' }],
+      ['subscribed', { channel: 'chat:room', recovered: true }],
+      ['message', 'a', { channel: 'chat:room', offset: 6 }],
+      ['message', 'b', { channel: 'chat:room', offset: 7 }],
+    ]);
+    expect(channel.joinData).toEqual({ members: 2 });
   });
 });

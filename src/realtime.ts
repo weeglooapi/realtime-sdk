@@ -408,7 +408,10 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
     return channel;
   }
 
-  /** Ends a server-side channel: the server took the connection out, or did not let it back in on reconnect. */
+  /**
+   * Ends a server-side channel: the server took the connection out, or did not let it back in on reconnect. One the gateway marked as
+   * a resync (2500) stays for the subscription the gateway makes again right after.
+   */
   private handleServerUnsubscribed(engineChannel: string): void {
     const unsubscribe = this.serverUnsubscribes.get(engineChannel);
     this.serverUnsubscribes.delete(engineChannel);
