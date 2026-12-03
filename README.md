@@ -102,6 +102,104 @@ document.querySelector('form').onsubmit = async (event) => {
 
 The channel's handler decides what a subscriber gets on joining, what a message does and who receives what. This example uses the built-in `ChatRoom` handler (the namespace's `handler` is `{ "type": "Builtin", "builtin": "ChatRoom" }`): it takes `{ t: text }`, broadcasts `{ u: userId, t: text, at: ms }` to the room, answers a refused line with `{ e: reason }`, and gives a joining subscriber the recent lines, oldest first.
 
+### The same chat room in plain JavaScript
+
+No Node.js, npm or bundler: one HTML file with two `<script>` tags. Fill in the two ids and `VERSION` / `INTEGRITY_FROM_MANIFEST` (see [Install](#with-a-script-tag-static-sites-weegloo-webhosting)), serve the page over `http(s)://` (the sign-in callback does not work from `file://`), and set it as the ServiceLogin's `callbackUrl` (see [`weegloo-service-user`](https://www.npmjs.com/package/weegloo-service-user)).
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>Lobby</title>
+
+<button id="login">Sign in</button>
+<button id="logout" hidden>Sign out</button>
+<ul id="lines"></ul>
+<form id="form" hidden>
+  <input id="text" autocomplete="off">
+  <button>Send</button>
+</form>
+<p id="status"></p>
+
+<script src="https://weegloo-media.com/static/libs/service-login/service-login.min.js"></script>
+<script
+  src="https://cdn.jsdelivr.net/npm/weegloo-realtime@VERSION/dist/weegloo-realtime.min.js"
+  integrity="INTEGRITY_FROM_MANIFEST"
+  crossorigin="anonymous"></script>
+<script>
+  const SPACE_ID = 'YOUR_SPACE_ID';
+  const REALTIME_ID = 'YOUR_REALTIME_ID';
+
+  const $ = (selector) => document.querySelector(selector);
+  const auth = WeeglooServiceLogin.init({ spaceId: SPACE_ID, provider: 'google' });
+
+  $('#login').onclick = () => auth.login();
+  $('#logout').onclick = async () => {
+    await auth.logout();
+    location.reload();
+  };
+
+  function showLine(line) {
+    const item = document.createElement('li');
+    item.textContent = `${line.u}: ${line.t}`; // textContent, never innerHTML: other users wrote this text
+    $('#lines').append(item);
+  }
+
+  async function joinLobby() {
+    const realtime = new WeeglooRealtime({
+      spaceId: SPACE_ID,
+      realtimeId: REALTIME_ID,
+      getToken: () => auth.getAccessToken(),
+    });
+    realtime.on('disconnected', ({ code, error }) => {
+      $('#status').textContent = `Disconnected (${code}${error ? `, ${error.code}` : ''})`;
+    });
+
+    const room = realtime.subscribe('chat:lobby');
+    room.on('state', (recent) => {
+      $('#lines').replaceChildren(); // state REPLACES what the page shows
+      (recent ?? []).forEach(showLine);
+    });
+    room.on('message', showLine); // a message ADDS one line
+    room.on('unsubscribed', ({ code, reason }) => {
+      $('#status').textContent = `Left the room (${code} ${reason})`;
+    });
+
+    $('#form').onsubmit = async (event) => {
+      event.preventDefault();
+      const text = $('#text').value.trim();
+      if (!text) return;
+      $('#text').value = '';
+      try {
+        const result = await room.send({ t: text }); // the line shows up when it comes back as a message
+        if (result.reply?.e) $('#status').textContent = `Not sent: ${result.reply.e}`;
+      } catch (error) {
+        $('#status').textContent = `Not sent: ${error.code}`;
+      }
+    };
+
+    await realtime.connect();
+    $('#form').hidden = false;
+  }
+
+  (async () => {
+    // The sign-in returns to this page with ?exchangeToken=...: trade it first.
+    if (location.search.includes('exchangeToken=')) {
+      try { await auth.handleCallback(); } catch (error) { console.error(error); }
+    }
+    if (!auth.isLoggedIn()) return;
+    $('#login').hidden = true;
+    $('#logout').hidden = false;
+    try {
+      await joinLobby();
+    } catch (error) {
+      $('#status').textContent = `Could not connect: ${error.code}`;
+    }
+  })();
+</script>
+```
+
+Without sign-in (a public page with a SpaceAccessToken), leave out the `service-login` script and the `auth` lines, call `joinLobby()` directly, and pass `token: 'SPCAT...'` in place of `getToken`. Each connection then gets its own user id.
+
 ---
 
 ## The rules that matter
