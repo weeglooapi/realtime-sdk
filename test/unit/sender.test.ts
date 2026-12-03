@@ -1,14 +1,17 @@
+import { createHash } from 'node:crypto';
+
 import { encode } from '@msgpack/msgpack';
 import protobuf from 'protobufjs';
 import { describe, expect, it, vi } from 'vitest';
 
 import { PayloadCodec } from '../../src/codec';
 import { RealtimeError } from '../../src/errors';
+import { derivedMessageSaltOf } from '../../src/result-tag';
 import { sendMessage, type ResultWatch, type SendTarget } from '../../src/sender';
 
 const root = protobuf.parse(`
   syntax = "proto3";
-  message ClientSend { string channel = 1; string message_id = 2; bytes data = 3; }
+  message ClientSend { string channel = 1; string message_id = 2; bytes data = 3; bytes message_salt = 4; }
   message ClientSendReply { int32 status = 1; bytes data = 2; string reason = 3; }
 `).root;
 const ClientSend = root.lookupType('ClientSend');
@@ -28,44 +31,70 @@ function replyOf(step: { status: number; data?: unknown; reason?: string }): Uin
   return ClientSendReply.encode(ClientSendReply.create({ status: step.status, data: step.data === undefined ? undefined : encode(step.data), reason: step.reason })).finish();
 }
 
-/** A channel that answers each send with the next step, and lets the test answer accepted messages. */
-function targetWith(steps: Step[], whenSubscribed: () => Promise<void> = () => Promise.resolve()) {
+/**
+ * A channel that answers each send with the next step, and lets the test answer accepted messages as the engine does: with a
+ * publication tagged with the result tag of the message's salt and id.
+ */
+function targetWith(steps: Step[], whenSubscribed: () => Promise<void> = () => Promise.resolve(), userId: () => string | undefined = () => 'u1') {
   const requests: Uint8Array[] = [];
   const answers = new Map<string, unknown>();
   const notifiers = new Map<string, () => void>();
+  const watched: Array<{ resultTag: string; messageId: string }> = [];
   const stopped: string[] = [];
+  const log: string[] = [];
   const target: SendTarget = {
     engineChannel: 'rt1:chat:room',
     whenSubscribed,
+    userId,
     rpc: vi.fn(async (request: Uint8Array) => {
       requests.push(request);
+      log.push(`send ${decodedRequest(request).messageId}`);
       const step = steps.shift();
       if (!step) throw new Error('no more steps');
       if ('error' in step) throw step.error;
       return replyOf(step);
     }),
-    watchResult: (messageId: string): ResultWatch => ({
-      wait: (timeout) =>
-        new Promise((resolve) => {
-          if (answers.has(messageId)) return resolve({ data: answers.get(messageId) });
-          const timer = setTimeout(() => resolve(undefined), timeout);
-          notifiers.set(messageId, () => {
-            clearTimeout(timer);
-            resolve({ data: answers.get(messageId) });
-          });
-        }),
-      stop: () => stopped.push(messageId),
-    }),
+    watchResult: (resultTag: string, messageId: string): ResultWatch => {
+      watched.push({ resultTag, messageId });
+      log.push(`watch ${messageId}`);
+      return {
+        wait: (timeout) =>
+          new Promise((resolve) => {
+            if (answers.has(resultTag)) return resolve({ data: answers.get(resultTag) });
+            const timer = setTimeout(() => resolve(undefined), timeout);
+            notifiers.set(resultTag, () => {
+              clearTimeout(timer);
+              resolve({ data: answers.get(resultTag) });
+            });
+          }),
+        stop: () => stopped.push(messageId),
+      };
+    },
   };
   const answer = (messageId: string, data: unknown) => {
-    answers.set(messageId, data);
-    notifiers.get(messageId)?.();
+    const sent = requests.map(decodedRequest).find((request) => request.messageId === messageId);
+    if (!sent) throw new Error(`${messageId} was not sent`);
+    const resultTag = resultTagOf(sent.messageSalt ?? [], messageId);
+    answers.set(resultTag, data);
+    notifiers.get(resultTag)?.();
   };
-  return { target, requests, answer, stopped };
+  return { target, requests, answer, watched, stopped, log };
 }
 
 function decodedRequest(request: Uint8Array) {
-  return ClientSend.toObject(ClientSend.decode(request), { bytes: Array }) as { channel: string; messageId: string; data?: number[] };
+  return ClientSend.toObject(ClientSend.decode(request), { bytes: Array }) as { channel: string; messageId: string; data?: number[]; messageSalt?: number[] };
+}
+
+/** The tag the engine puts on the publications that answer a message. */
+function resultTagOf(salt: number[], messageId: string): string {
+  return createHash('sha256').update(Uint8Array.from(salt)).update(messageId, 'utf8').digest().subarray(0, 9).toString('base64url');
+}
+
+/** A subscription the test lets happen. */
+function pendingSubscription() {
+  let subscribe: () => void = () => undefined;
+  const subscribed = new Promise<void>((resolve) => (subscribe = resolve));
+  return { whenSubscribed: () => subscribed, subscribe };
 }
 
 describe('sendMessage', () => {
@@ -152,11 +181,66 @@ describe('sendMessage', () => {
     expect(requests).toHaveLength(1);
   });
 
-  it('sends again after a timeout or a closed connection, with the same bytes', async () => {
-    const { target, requests } = targetWith([{ error: { code: 1, message: 'timeout' } }, { error: { code: 11, message: 'connection closed' } }, { status: DONE }]);
+  it('sends again after a timeout or a closed connection, with the same bytes and so the same salt', async () => {
+    const { target, requests, watched } = targetWith([{ error: { code: 1, message: 'timeout' } }, { error: { code: 11, message: 'connection closed' } }, { status: DONE }]);
 
     await expect(sendMessage(target, codec, 'x')).resolves.toMatchObject({ status: 'done' });
+    expect(requests).toHaveLength(3);
     expect(new Set(requests.map((request) => request.join(','))).size).toBe(1);
+    expect(decodedRequest(requests[0]!).messageSalt).toHaveLength(16);
+    expect(watched).toHaveLength(1);
+  });
+
+  it('salts each message with new random bytes, and watches for the tag of its salt and id before it first goes out', async () => {
+    const { target, requests, watched, log } = targetWith([{ status: DONE }, { status: DONE }]);
+
+    const first = await sendMessage(target, codec, 'a');
+    const second = await sendMessage(target, codec, 'b');
+
+    const salts = requests.map((request) => decodedRequest(request).messageSalt ?? []);
+    expect(salts.map((salt) => salt.length)).toEqual([16, 16]);
+    expect(salts[0]).not.toEqual(salts[1]);
+    expect(watched).toEqual([
+      { resultTag: resultTagOf(salts[0]!, first.messageId), messageId: first.messageId },
+      { resultTag: resultTagOf(salts[1]!, second.messageId), messageId: second.messageId },
+    ]);
+    expect(log).toEqual([`watch ${first.messageId}`, `send ${first.messageId}`, `watch ${second.messageId}`, `send ${second.messageId}`]);
+  });
+
+  it('derives the salt of an app id from the channel, the user id the connection has when the message first goes out, and the id', async () => {
+    const subscription = pendingSubscription();
+    let userId: string | undefined;
+    const { target, requests } = targetWith([{ status: DONE }, { status: DUPLICATE }, { status: DONE }], subscription.whenSubscribed, () => userId);
+
+    const sending = sendMessage(target, codec, 'a', { messageId: 'm-1' });
+    userId = 'u1';
+    subscription.subscribe();
+    await sending;
+    await sendMessage(target, codec, 'a', { messageId: 'm-1' });
+    userId = 'u2';
+    await sendMessage(target, codec, 'a', { messageId: 'm-1' });
+
+    const salts = requests.map((request) => decodedRequest(request).messageSalt);
+    expect(salts[0]).toEqual([...derivedMessageSaltOf('rt1:chat:room', 'u1', 'm-1')]);
+    expect(salts[1]).toEqual(salts[0]);
+    expect(salts[2]).toEqual([...derivedMessageSaltOf('rt1:chat:room', 'u2', 'm-1')]);
+    expect(salts[2]).not.toEqual(salts[0]);
+  });
+
+  it('sends the messages that waited for the channel in the order they were made, salting each as it goes out', async () => {
+    const subscription = pendingSubscription();
+    const { target, requests } = targetWith(Array.from({ length: 4 }, () => ({ status: DONE })), subscription.whenSubscribed);
+
+    const sendings = [
+      sendMessage(target, codec, 1, { messageId: 'a' }),
+      sendMessage(target, codec, 2),
+      sendMessage(target, codec, 3, { messageId: 'c' }),
+      sendMessage(target, codec, 4),
+    ];
+    subscription.subscribe();
+    const results = await Promise.all(sendings);
+
+    expect(requests.map((request) => decodedRequest(request).messageId)).toEqual(results.map((result) => result.messageId));
   });
 
   it.each([
@@ -179,6 +263,7 @@ describe('sendMessage', () => {
       const target: SendTarget = {
         engineChannel: 'rt1:chat:room',
         whenSubscribed: () => Promise.resolve(),
+        userId: () => 'u1',
         rpc: (request) => {
           requests.push(request);
           return new Promise((_, reject) => setTimeout(() => reject({ code: 1, message: 'timeout' }), 5000));
@@ -224,10 +309,21 @@ describe('sendMessage', () => {
     await expect(sendMessage(targetWith([]).target, codec, new Uint8Array(65_536))).rejects.toMatchObject({ code: 'TOO_LARGE' });
   });
 
-  it('does not send to a channel that will not take it', async () => {
-    const { target } = targetWith([], () => Promise.reject(new RealtimeError('NOT_SUBSCRIBED', 'gone')));
+  it('counts the salt in the size of a message before it is made', async () => {
+    const messageId = 'x'.repeat(36);
+    const fits = targetWith([{ status: DONE }]);
+
+    await expect(sendMessage(fits.target, codec, new Uint8Array(65_394), { messageId })).resolves.toMatchObject({ status: 'done' });
+    await expect(sendMessage(targetWith([]).target, codec, new Uint8Array(65_395), { messageId })).rejects.toMatchObject({ code: 'TOO_LARGE' });
+    expect(fits.requests[0]!.length + 64).toBe(65_536);
+  });
+
+  it('does not send to a channel that will not take it, nor watch for an answer', async () => {
+    const { target, watched, stopped } = targetWith([], () => Promise.reject(new RealtimeError('NOT_SUBSCRIBED', 'gone')));
 
     await expect(sendMessage(target, codec, 1)).rejects.toMatchObject({ code: 'NOT_SUBSCRIBED' });
     expect(target.rpc).not.toHaveBeenCalled();
+    expect(watched).toEqual([]);
+    expect(stopped).toEqual([]);
   });
 });

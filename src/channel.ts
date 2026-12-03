@@ -44,7 +44,10 @@ export interface MessageContext {
   channel: string;
   /** Position in the channel's stream, in namespaces with recovery. */
   offset?: number;
-  /** The id of the sent message this answers: every broadcast of an immediate-mode message, and tick results the handler tied to one. */
+  /**
+   * The id of this client's sent message this answers: every broadcast of an immediate-mode message, and tick results the handler
+   * tied to one. Only among the latest 1,000 messages the channel object sent; never for messages of other connections.
+   */
   messageId?: string;
 }
 
@@ -114,6 +117,8 @@ export interface ChannelHost {
   readonly codec: PayloadCodec;
   readonly timeout: number;
   isDisconnected(): boolean;
+  /** The id the connection is known by, once connected. */
+  userId(): string | undefined;
   centrifuge(): Centrifuge | undefined;
   subscriptionToken(channel: RealtimeChannel, data: AccessData | undefined): Promise<string>;
   release(channel: RealtimeChannel): void;
@@ -132,15 +137,19 @@ interface StatusWaiter {
   timer: ReturnType<typeof setTimeout>;
 }
 
-/** The answer a sent message got, once its publication came. */
+/** A message on its way and the answer it got, once its publication came. */
 interface ResultSlot {
+  messageId: string;
   answer?: { data: unknown };
   notify?: () => void;
 }
 
 const SERVER_UNSUBSCRIBE_CODE = 2000;
 const TRANSPORT_CLOSED_CODE = 1;
-const MESSAGE_ID_TAG = 'mid';
+/** The publication tag that holds the result tag of the message the publication answers. */
+const RESULT_TAG = 'mid';
+/** How many sent messages a channel still names by their result tags once their sending ended. */
+const REMEMBERED_SENT_MESSAGES = 1000;
 /** centrifuge-js reports these itself with the token error as a string; the SDK reports the error with its details instead. */
 const TOKEN_ERROR_TYPES: ReadonlySet<string> = new Set(['subscribeToken', 'refreshToken']);
 
@@ -158,7 +167,10 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
   private subscription: Subscription | undefined;
   private tokenRefusal: RealtimeError | undefined;
   private readonly waiters = new Set<StatusWaiter>();
+  /** The messages being sent, by their result tags. */
   private readonly results = new Map<string, ResultSlot>();
+  /** The ids of the latest messages whose sending ended, by their result tags, oldest first. */
+  private readonly sentMessageIds = new Map<string, string>();
 
   private constructor(
     private readonly host: ChannelHost,
@@ -198,8 +210,9 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
       {
         engineChannel: this.engineChannel,
         whenSubscribed: () => this.whenSubscribed(),
+        userId: () => this.host.userId(),
         rpc: (request) => this.rpc(request),
-        watchResult: (messageId) => this.watchResult(messageId),
+        watchResult: (resultTag, messageId) => this.watchResult(resultTag, messageId),
       },
       this.host.codec,
       data,
@@ -278,9 +291,10 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
 
   /** @internal */
   handlePublication(context: Pick<PublicationContext, 'data' | 'offset' | 'tags'>): void {
-    const messageContext = messageContextOf(this.name, context);
+    const resultTag = context.tags?.[RESULT_TAG] || undefined;
+    const messageContext = messageContextOf(this.name, context.offset, this.sentMessageIdOf(resultTag));
     this.emitDecoded(context.data, (data) => {
-      this.answerResult(messageContext.messageId, data);
+      this.answerResult(resultTag, data);
       this.emit('message', data, messageContext);
     });
   }
@@ -409,22 +423,40 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     this.waiters.clear();
   }
 
-  /** Waits for the publication that answers a sent message, for the tick mode's accepted messages. */
-  private watchResult(messageId: string): ResultWatch {
-    const slot: ResultSlot = {};
-    this.results.set(messageId, slot);
+  /** Waits for the publication with a sent message's result tag, for the tick mode's accepted messages, and names the message in it. */
+  private watchResult(resultTag: string, messageId: string): ResultWatch {
+    const slot: ResultSlot = { messageId };
+    this.results.set(resultTag, slot);
     return {
       wait: (timeout) => waitForAnswer(slot, timeout),
       stop: () => {
-        if (this.results.get(messageId) === slot) {
-          this.results.delete(messageId);
+        if (this.results.get(resultTag) === slot) {
+          this.results.delete(resultTag);
         }
+        this.rememberSentMessage(resultTag, messageId);
       },
     };
   }
 
-  private answerResult(messageId: string | undefined, data: unknown): void {
-    const slot = messageId === undefined ? undefined : this.results.get(messageId);
+  /** Keeps naming a message whose sending ended in publications that answer it later, such as recovered ones, up to the latest 1,000. */
+  private rememberSentMessage(resultTag: string, messageId: string): void {
+    this.sentMessageIds.delete(resultTag);
+    this.sentMessageIds.set(resultTag, messageId);
+    if (this.sentMessageIds.size > REMEMBERED_SENT_MESSAGES) {
+      this.sentMessageIds.delete(this.sentMessageIds.keys().next().value as string);
+    }
+  }
+
+  /** The id of this client's message with the result tag, while it is being sent or among the latest it sent. */
+  private sentMessageIdOf(resultTag: string | undefined): string | undefined {
+    if (resultTag === undefined) {
+      return undefined;
+    }
+    return this.results.get(resultTag)?.messageId ?? this.sentMessageIds.get(resultTag);
+  }
+
+  private answerResult(resultTag: string | undefined, data: unknown): void {
+    const slot = resultTag === undefined ? undefined : this.results.get(resultTag);
     if (slot && !slot.answer) {
       slot.answer = { data };
       slot.notify?.();
@@ -481,13 +513,12 @@ function notSubscribed(name: string): RealtimeError {
   return new RealtimeError('NOT_SUBSCRIBED', `not subscribed to ${name}`);
 }
 
-function messageContextOf(channel: string, context: Pick<PublicationContext, 'offset' | 'tags'>): MessageContext {
+function messageContextOf(channel: string, offset: number | undefined, messageId: string | undefined): MessageContext {
   const messageContext: MessageContext = { channel };
-  if (context.offset !== undefined) {
-    messageContext.offset = context.offset;
+  if (offset !== undefined) {
+    messageContext.offset = offset;
   }
-  const messageId = context.tags?.[MESSAGE_ID_TAG];
-  if (messageId) {
+  if (messageId !== undefined) {
     messageContext.messageId = messageId;
   }
   return messageContext;

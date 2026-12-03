@@ -1,26 +1,50 @@
+import { createHash } from 'node:crypto';
+
 import { encode } from '@msgpack/msgpack';
 import protobuf from 'protobufjs';
 import { describe, expect, it, vi } from 'vitest';
 
-import { RealtimeChannel, type ChannelHost, type ChannelSubscription } from '../../src/channel';
+import { RealtimeChannel, type ChannelHost, type ChannelSubscription, type MessageContext } from '../../src/channel';
 import { PayloadCodec } from '../../src/codec';
 import { RealtimeError } from '../../src/errors';
 
-const ClientSendReply = protobuf.parse('syntax = "proto3"; message ClientSendReply { int32 status = 1; bytes data = 2; string reason = 3; }').root.lookupType('ClientSendReply');
+const root = protobuf.parse(`
+  syntax = "proto3";
+  message ClientSend { string channel = 1; string message_id = 2; bytes data = 3; bytes message_salt = 4; }
+  message ClientSendReply { int32 status = 1; bytes data = 2; string reason = 3; }
+`).root;
+const ClientSend = root.lookupType('ClientSend');
+const ClientSendReply = root.lookupType('ClientSendReply');
 
 function hostWith(rpcReply?: { status: number }, overrides: Partial<ChannelHost> = {}) {
-  const rpc = vi.fn(async () => ({ data: rpcReply ? ClientSendReply.encode(ClientSendReply.create(rpcReply)).finish() : new Uint8Array(0) }));
+  const rpc = vi.fn(async (_method: string, _request: Uint8Array) => ({
+    data: rpcReply ? ClientSendReply.encode(ClientSendReply.create(rpcReply)).finish() : new Uint8Array(0),
+  }));
   const released: RealtimeChannel[] = [];
   const host: ChannelHost = {
     codec: new PayloadCodec(false),
     timeout: 200,
     isDisconnected: () => false,
+    userId: () => 'u1',
     centrifuge: () => ({ rpc }) as never,
     subscriptionToken: async () => 'token',
     release: (channel) => released.push(channel),
     ...overrides,
   };
   return { host, rpc, released };
+}
+
+/** The message ids of the sends the channel made, in order. */
+function sentMessageIds(rpc: ReturnType<typeof hostWith>['rpc']): string[] {
+  return rpc.mock.calls.map(([, request]) => (ClientSend.decode(request) as unknown as { messageId: string }).messageId);
+}
+
+/** The tags the engine puts on the publications that answer the sends the channel made, in order. */
+function resultTagsOf(rpc: ReturnType<typeof hostWith>['rpc']): string[] {
+  return rpc.mock.calls.map(([, request]) => {
+    const { messageId, messageSalt } = ClientSend.decode(request) as unknown as { messageId: string; messageSalt: Uint8Array };
+    return createHash('sha256').update(messageSalt).update(messageId, 'utf8').digest().subarray(0, 9).toString('base64url');
+  });
 }
 
 function serverChannel(host: ChannelHost) {
@@ -96,17 +120,42 @@ describe('RealtimeChannel — listeners that end the channel', () => {
 });
 
 describe('RealtimeChannel — events', () => {
-  it('gives messages with their offset and the id of the message they answer', () => {
-    const channel = serverChannel(hostWith().host);
+  it('gives messages with their offset, and the id of the message of this client they answer by its result tag', async () => {
+    const { host, rpc } = hostWith({ status: 2 });
+    const channel = serverChannel(host);
+    channel.handleSubscribed(joined);
+    await channel.send('hi', { messageId: 'm1' });
     const events = record(channel);
 
-    channel.handlePublication({ data: encode('hi'), offset: 7, tags: { mid: 'm1' } });
+    channel.handlePublication({ data: encode('hi'), offset: 7, tags: { mid: resultTagsOf(rpc)[0]! } });
+    channel.handlePublication({ data: encode('id as tag'), offset: 8, tags: { mid: 'm1' } });
+    channel.handlePublication({ data: encode('theirs'), offset: 9, tags: { mid: 'OFgJDpt2Jghd' } });
     channel.handlePublication({ data: encode('plain') });
 
     expect(events).toEqual([
       ['message', 'hi', { channel: 'chat:room', offset: 7, messageId: 'm1' }],
+      ['message', 'id as tag', { channel: 'chat:room', offset: 8 }],
+      ['message', 'theirs', { channel: 'chat:room', offset: 9 }],
       ['message', 'plain', { channel: 'chat:room' }],
     ]);
+  });
+
+  it('names a message while it is being sent, and the latest 1,000 it sent once their sending ended', async () => {
+    const { host, rpc } = hostWith({ status: 2 });
+    const channel = serverChannel(host);
+    channel.handleSubscribed(joined);
+    for (let i = 0; i <= 1000; i++) {
+      await channel.send(i);
+    }
+    const ids = sentMessageIds(rpc);
+    const tags = resultTagsOf(rpc);
+    const events = record(channel);
+
+    channel.handlePublication({ data: encode('oldest'), tags: { mid: tags[0]! } });
+    channel.handlePublication({ data: encode('second'), tags: { mid: tags[1]! } });
+    channel.handlePublication({ data: encode('latest'), tags: { mid: tags[1000]! } });
+
+    expect(events.map(([, , context]) => (context as MessageContext).messageId)).toEqual([undefined, ids[1], ids[1000]]);
   });
 
   it('reports data that is not MessagePack instead of delivering it', () => {
@@ -205,16 +254,32 @@ describe('RealtimeChannel — sending', () => {
     expect(Date.now() - started).toBeLessThan(1000);
   });
 
-  it('answers an accepted message with the publication that carries its id', async () => {
-    const { host } = hostWith({ status: 1 });
+  it('answers an accepted message with the publication that carries its result tag, naming the message in it', async () => {
+    const { host, rpc } = hostWith({ status: 1 });
     const channel = serverChannel(host);
     channel.handleSubscribed(joined);
+    const events = record(channel);
 
     const sending = channel.send('move', { messageId: 'm1', waitForResult: true });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    channel.handlePublication({ data: encode({ moved: true }), tags: { mid: 'm1' } });
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1));
+    channel.handlePublication({ data: encode({ moved: false }), tags: { mid: 'm1' } });
+    channel.handlePublication({ data: encode({ moved: true }), tags: { mid: resultTagsOf(rpc)[0]! } });
 
     await expect(sending).resolves.toEqual({ status: 'done', messageId: 'm1', publication: { moved: true } });
+    expect(events.at(-1)).toEqual(['message', { moved: true }, { channel: 'chat:room', messageId: 'm1' }]);
+  });
+
+  it('sends the messages that waited for the subscription in the order they were made', async () => {
+    const { host, rpc } = hostWith({ status: 2 });
+    const channel = serverChannel(host);
+
+    const sendings = [channel.send(1, { messageId: 'a' }), channel.send(2), channel.send(3, { messageId: 'c' }), channel.send(4)];
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    channel.handleSubscribed(joined);
+    const results = await Promise.all(sendings);
+
+    expect(sentMessageIds(rpc)).toEqual(results.map((result) => result.messageId));
+    expect(results.map((result) => result.messageId)).toEqual(['a', expect.any(String), 'c', expect.any(String)]);
   });
 
   it('stops waiting for an answer when the channel ends', async () => {

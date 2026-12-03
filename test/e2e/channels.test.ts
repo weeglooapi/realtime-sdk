@@ -174,6 +174,25 @@ describe('channels', () => {
       expect(namesOf(events, 'message')).toEqual([[{ move: 'left' }, { channel: 'chat:tick-wait', offset: 1, messageId: result.messageId }]]);
     });
 
+    it('names the message a publication answers to its sender alone, also for an id of the app', async () => {
+      const sender = await subscribed('chat:tagged');
+      const other = await subscribed('chat:tagged');
+
+      const own = await sender.channel.send('mine', { messageId: 'app-id-1' });
+      const made = await sender.channel.send('made');
+      await until(() => namesOf(other.events, 'message').length === 2 && namesOf(sender.events, 'message').length === 2);
+
+      expect(own).toMatchObject({ status: 'done', messageId: 'app-id-1' });
+      expect(namesOf(sender.events, 'message')).toEqual([
+        ['mine', { channel: 'chat:tagged', offset: 1, messageId: 'app-id-1' }],
+        ['made', { channel: 'chat:tagged', offset: 2, messageId: made.messageId }],
+      ]);
+      expect(namesOf(other.events, 'message')).toEqual([
+        ['mine', { channel: 'chat:tagged', offset: 1 }],
+        ['made', { channel: 'chat:tagged', offset: 2 }],
+      ]);
+    });
+
     it('sends again with the same id when the reply is lost, and gets a duplicate', async () => {
       const { channel, events } = await subscribed('chat:lost-reply');
       await admin('send-modes', { modes: 'drop-reply' });

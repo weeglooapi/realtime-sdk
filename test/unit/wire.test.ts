@@ -8,7 +8,7 @@ import { decodeClientSendReply, decodeServerMessage, encodeClientSend, SendStatu
 const root = protobuf.parse(`
   syntax = "proto3";
   package realtimeengine.v1;
-  message ClientSend { string channel = 1; string message_id = 2; bytes data = 3; }
+  message ClientSend { string channel = 1; string message_id = 2; bytes data = 3; bytes message_salt = 4; }
   message ClientSendReply { SendStatus status = 1; bytes data = 2; string reason = 3; }
   message ServerUnsubscribe { string channel = 1; string reason = 2; uint32 code = 3; }
   message ServerMessage { oneof message { ServerUnsubscribe unsubscribe = 1; } }
@@ -23,27 +23,36 @@ const ProtoSendStatus = root.lookupEnum('realtimeengine.v1.SendStatus');
 const ServerMessage = root.lookupType('realtimeengine.v1.ServerMessage');
 
 describe('encodeClientSend', () => {
+  const salt = Uint8Array.from({ length: 16 }, (_, i) => 0xf0 + i);
+
   it('writes what protobuf reads as a ClientSend', () => {
     const data = new Uint8Array([0x81, 0xa1, 0x74, 0xa2, 0x68, 0x69]);
-    const encoded = encodeClientSend('rt1:chat:room-1', '0d6f3c1e-message', data);
+    const encoded = encodeClientSend('rt1:chat:room-1', '0d6f3c1e-message', data, salt);
 
     const decoded = ClientSend.toObject(ClientSend.decode(encoded), { bytes: Array });
 
-    expect(decoded).toEqual({ channel: 'rt1:chat:room-1', messageId: '0d6f3c1e-message', data: [...data] });
+    expect(decoded).toEqual({ channel: 'rt1:chat:room-1', messageId: '0d6f3c1e-message', data: [...data], messageSalt: [...salt] });
   });
 
-  it('writes the same bytes as protobuf, without the empty data field', () => {
-    const expected = ClientSend.encode(ClientSend.create({ channel: 'rt1:chat:é', messageId: 'id' })).finish();
+  it('writes the same bytes as protobuf, with the salt and without the empty data field', () => {
+    const expected = ClientSend.encode(ClientSend.create({ channel: 'rt1:chat:é', messageId: 'id', messageSalt: salt })).finish();
 
-    expect([...encodeClientSend('rt1:chat:é', 'id', new Uint8Array(0))]).toEqual([...expected]);
+    expect([...encodeClientSend('rt1:chat:é', 'id', new Uint8Array(0), salt)]).toEqual([...expected]);
+  });
+
+  it('writes no salt field for an empty salt', () => {
+    const expected = ClientSend.encode(ClientSend.create({ channel: 'rt1:chat:a', messageId: 'id', data: new Uint8Array([1]) })).finish();
+
+    expect([...encodeClientSend('rt1:chat:a', 'id', new Uint8Array([1]), new Uint8Array(0))]).toEqual([...expected]);
   });
 
   it('writes lengths over 127 as multi-byte varints', () => {
     const data = new Uint8Array(70000).fill(7);
 
-    const decoded = ClientSend.decode(encodeClientSend('rt1:chat:a', 'id', data)) as unknown as { data: Uint8Array };
+    const decoded = ClientSend.decode(encodeClientSend('rt1:chat:a', 'id', data, salt)) as unknown as { data: Uint8Array; messageSalt: Uint8Array };
 
     expect(decoded.data.length).toBe(70000);
+    expect([...decoded.messageSalt]).toEqual([...salt]);
   });
 });
 

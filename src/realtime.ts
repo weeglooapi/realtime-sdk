@@ -224,6 +224,7 @@ export class WeeglooRealtime extends Emitter<RealtimeEvents> {
       codec: this.codec,
       timeout: this.timeout,
       isDisconnected: () => this.currentStatus === 'disconnected',
+      userId: () => this.connectedUserId,
       centrifuge: () => this.client,
       subscriptionToken: (channel: RealtimeChannel, data: AccessData | undefined) => this.subscriptionTokens.request(channel.name, data),
       release: (channel: RealtimeChannel) => this.release(channel),

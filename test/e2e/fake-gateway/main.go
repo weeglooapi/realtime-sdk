@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -36,6 +37,11 @@ const (
 
 	// websocketMessageSizeLimit is the gateway's bound on one WebSocket message from a client.
 	websocketMessageSizeLimit = 64 << 10
+
+	// messageSaltBytes is the length of the salt a client may send with a message, from which the channel tags the message's answer.
+	messageSaltBytes = 16
+	// resultTagBytes is how much of the SHA-256 of a message's salt and id the tag of its answer holds.
+	resultTagBytes = 9
 )
 
 type connectClaims struct {
@@ -431,7 +437,7 @@ func (f *fake) rpc(client *centrifuge.Client, e centrifuge.RPCEvent, cb centrifu
 		cb(centrifuge.RPCReply{}, centrifuge.ErrorMethodNotFound)
 		return
 	}
-	channel, messageID, data, err := decodeClientSend(e.Data)
+	channel, messageID, data, salt, err := decodeClientSend(e.Data)
 	if _, inApp := namespaceOf(channel); err != nil || !inApp {
 		cb(centrifuge.RPCReply{}, centrifuge.ErrorBadRequest)
 		return
@@ -440,14 +446,19 @@ func (f *fake) rpc(client *centrifuge.Client, e centrifuge.RPCEvent, cb centrifu
 		cb(centrifuge.RPCReply{}, centrifuge.ErrorLimitExceeded)
 		return
 	}
+	if len(salt) != 0 && len(salt) != messageSaltBytes {
+		cb(centrifuge.RPCReply{}, centrifuge.ErrorBadRequest)
+		return
+	}
 	if !client.IsSubscribed(channel) {
 		cb(centrifuge.RPCReply{Data: encodeReply(statusRejected, nil, "not joined")}, nil)
 		return
 	}
-	f.handleSend(client.UserID()+"|"+channel+"|"+messageID, channel, messageID, data, cb)
+	f.handleSend(client.UserID()+"|"+channel+"|"+messageID, channel, resultTagOf(salt, messageID), data, cb)
 }
 
-func (f *fake) handleSend(key, channel, messageID string, data []byte, cb centrifuge.RPCCallback) {
+// handleSend answers a message as a channel does; the publications that answer it carry its result tag.
+func (f *fake) handleSend(key, channel, resultTag string, data []byte, cb centrifuge.RPCCallback) {
 	mode, duplicate := f.nextSend(key)
 	switch {
 	case duplicate:
@@ -459,15 +470,25 @@ func (f *fake) handleSend(key, channel, messageID string, data []byte, cb centri
 	case mode == "accept":
 		f.remember(key)
 		cb(centrifuge.RPCReply{Data: encodeReply(statusAccepted, nil, "")}, nil)
-		go func() { time.Sleep(50 * time.Millisecond); f.publish(channel, data, messageID) }()
+		go func() { time.Sleep(50 * time.Millisecond); f.publish(channel, data, resultTag) }()
 	case mode == "drop-reply":
 		f.remember(key)
-		f.publish(channel, data, messageID)
+		f.publish(channel, data, resultTag)
 	default:
 		f.remember(key)
-		f.publish(channel, data, messageID)
+		f.publish(channel, data, resultTag)
 		cb(centrifuge.RPCReply{Data: encodeReply(statusDone, data, "")}, nil)
 	}
+}
+
+// resultTagOf is the tag the channel puts on the publications that answer a message: the first resultTagBytes of the SHA-256 of
+// the salt and the id, in unpadded base64url. A message without a salt or an id gets none.
+func resultTagOf(salt []byte, messageID string) string {
+	if len(salt) == 0 || messageID == "" {
+		return ""
+	}
+	sum := sha256.Sum256(append(append([]byte(nil), salt...), messageID...))
+	return base64.RawURLEncoding.EncodeToString(sum[:resultTagBytes])
 }
 
 // nextSend takes the mode the tests queued for the next send, and tells whether the message was already processed.
@@ -491,21 +512,22 @@ func (f *fake) remember(key string) {
 	f.processed[key] = true
 }
 
-func (f *fake) publish(channel string, data []byte, messageID string) {
+// publish sends a publication to the channel, with the result tag of the message it answers in the tag "mid" when it answers one.
+func (f *fake) publish(channel string, data []byte, resultTag string) {
 	options := []centrifuge.PublishOption{centrifuge.WithHistory(historySize, historyTTL)}
-	if messageID != "" {
-		options = append(options, centrifuge.WithTags(map[string]string{"mid": messageID}))
+	if resultTag != "" {
+		options = append(options, centrifuge.WithTags(map[string]string{"mid": resultTag}))
 	}
 	if _, err := f.node.Publish(channel, data, options...); err != nil {
 		log.Printf("publish %s: %v", channel, err)
 	}
 }
 
-func decodeClientSend(b []byte) (channel, messageID string, data []byte, err error) {
+func decodeClientSend(b []byte) (channel, messageID string, data, salt []byte, err error) {
 	for len(b) > 0 {
 		number, wireType, n := protowire.ConsumeTag(b)
 		if n < 0 {
-			return "", "", nil, protowire.ParseError(n)
+			return "", "", nil, nil, protowire.ParseError(n)
 		}
 		b = b[n:]
 		switch {
@@ -517,15 +539,19 @@ func decodeClientSend(b []byte) (channel, messageID string, data []byte, err err
 			var value []byte
 			value, n = protowire.ConsumeBytes(b)
 			data = append([]byte(nil), value...)
+		case number == 4 && wireType == protowire.BytesType:
+			var value []byte
+			value, n = protowire.ConsumeBytes(b)
+			salt = append([]byte(nil), value...)
 		default:
 			n = protowire.ConsumeFieldValue(number, wireType, b)
 		}
 		if n < 0 {
-			return "", "", nil, protowire.ParseError(n)
+			return "", "", nil, nil, protowire.ParseError(n)
 		}
 		b = b[n:]
 	}
-	return channel, messageID, data, nil
+	return channel, messageID, data, salt, nil
 }
 
 func encodeReply(status int, data []byte, reason string) []byte {

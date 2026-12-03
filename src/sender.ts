@@ -2,6 +2,7 @@ import { callFailureOf, isCallError, type CallFailure } from './call-errors';
 import type { PayloadCodec } from './codec';
 import { RealtimeError } from './errors';
 import { MAX_WEBSOCKET_MESSAGE_BYTES } from './frame-splitter';
+import { derivedMessageSaltOf, MESSAGE_SALT_BYTES, newMessageSalt, resultTagOf } from './result-tag';
 import { decodeClientSendReply, encodeClientSend, SendStatus, type ClientSendReply } from './wire';
 
 const DEFAULT_ATTEMPTS = 3;
@@ -26,7 +27,7 @@ export interface SendOptions {
   attempts?: number;
   /**
    * Tick-mode channels accept a message and answer it with a publication on a later tick. True: wait for the publication that
-   * carries the message's id, give it as `publication`, and send the message again when none comes in `resultTimeout`. Only for
+   * answers the message, give it as `publication`, and send the message again when none comes in `resultTimeout`. Only for
    * handlers that answer each message that way (the built-in ChatRoom and Relay do). Default false: resolve with `accepted`.
    */
   waitForResult?: boolean;
@@ -57,37 +58,47 @@ export interface SendTarget {
   readonly engineChannel: string;
   /** Resolves once the channel takes messages, or fails when it will not. */
   whenSubscribed(): Promise<void>;
+  /** The id the connection is known by, once connected. */
+  userId(): string | undefined;
   /** Calls the RPC method "send" with its data and gives the reply data. */
   rpc(data: Uint8Array): Promise<Uint8Array>;
-  watchResult(messageId: string): ResultWatch;
+  /** Waits for the publication with the result tag of a message, and names the message in the publications with that tag. */
+  watchResult(resultTag: string, messageId: string): ResultWatch;
 }
 
 /** What one sending of a message came to. */
 type Attempt = { kind: 'result'; result: SendResult } | { kind: 'retry'; error: RealtimeError } | { kind: 'unanswered' };
 
-/** One message on its way: the request and how to send it. */
+/** One message on its way: its data and how to send it. */
 interface Delivery {
   target: SendTarget;
   codec: PayloadCodec;
   messageId: string;
-  request: Uint8Array;
+  /** The data in MessagePack. */
+  payload: Uint8Array;
   options: SendOptions;
-  watch: ResultWatch;
-  /** When the request first went out, if it did. */
-  firstSentAt?: number;
+  /** What the first sending fixed for the later ones, once it went out. */
+  sending?: Sending;
 }
 
-/** Sends a message, and sends it again with the same id while no answer comes. */
+/** The request every sending of a message sends, salted at the first one, the watch for its answer, and when it first went out. */
+interface Sending {
+  request: Uint8Array;
+  watch: ResultWatch;
+  firstSentAt: number;
+}
+
+/** Sends a message, and sends it again with the same id and salt while no answer comes. */
 export async function sendMessage(target: SendTarget, codec: PayloadCodec, data: unknown, options: SendOptions = {}): Promise<SendResult> {
   const messageId = options.messageId ?? newMessageId();
   assertMessageId(messageId);
-  const request = encodeClientSend(target.engineChannel, messageId, codec.encode(data));
-  assertFitsWebSocketMessage(request);
-  const watch = target.watchResult(messageId);
+  const payload = codec.encode(data);
+  assertFitsWebSocketMessage(target.engineChannel, messageId, payload);
+  const delivery: Delivery = { target, codec, messageId, payload, options };
   try {
-    return await sendUntilAnswered({ target, codec, messageId, request, options, watch });
+    return await sendUntilAnswered(delivery);
   } finally {
-    watch.stop();
+    delivery.sending?.watch.stop();
   }
 }
 
@@ -108,15 +119,15 @@ async function sendUntilAnswered(delivery: Delivery): Promise<SendResult> {
 
 /** A resend after the delay still reaches the channel while it knows the message id from the first sending. */
 function isResendInWindow(delivery: Delivery, delay: number): boolean {
-  return delivery.firstSentAt === undefined || Date.now() + delay - delivery.firstSentAt <= RESEND_WINDOW_MS;
+  return delivery.sending === undefined || Date.now() + delay - delivery.sending.firstSentAt <= RESEND_WINDOW_MS;
 }
 
 async function sendOnce(delivery: Delivery): Promise<Attempt> {
   try {
     await delivery.target.whenSubscribed();
-    delivery.firstSentAt ??= Date.now();
-    const reply = decodeClientSendReply(await delivery.target.rpc(delivery.request));
-    return await outcomeOf(reply, delivery);
+    const sending = (delivery.sending ??= firstSendingOf(delivery));
+    const reply = decodeClientSendReply(await delivery.target.rpc(sending.request));
+    return await outcomeOf(reply, delivery, sending.watch);
   } catch (thrown) {
     const failure = sendFailureOf(thrown);
     if (!failure.retry) {
@@ -126,12 +137,31 @@ async function sendOnce(delivery: Delivery): Promise<Attempt> {
   }
 }
 
-async function outcomeOf(reply: ClientSendReply, delivery: Delivery): Promise<Attempt> {
+/**
+ * Salts the message right before it first goes out, once the connection's user id is known, and from then on watches for the
+ * publication with its result tag. It takes no turn of the event loop, so messages go out in the order the channel let them.
+ */
+function firstSendingOf(delivery: Delivery): Sending {
+  const { target, messageId } = delivery;
+  const salt = saltOf(delivery);
+  return {
+    request: encodeClientSend(target.engineChannel, messageId, delivery.payload, salt),
+    watch: target.watchResult(resultTagOf(salt, messageId), messageId),
+    firstSentAt: Date.now(),
+  };
+}
+
+/** A new salt for a message whose id the SDK made; one derived from the app's own id, which a resend after a reload derives again. */
+function saltOf({ target, messageId, options }: Delivery): Uint8Array {
+  return options.messageId === undefined ? newMessageSalt() : derivedMessageSaltOf(target.engineChannel, target.userId() ?? '', messageId);
+}
+
+async function outcomeOf(reply: ClientSendReply, delivery: Delivery, watch: ResultWatch): Promise<Attempt> {
   if (delivery.options.waitForResult !== true || !isAnsweredByPublication(reply.status)) {
     return { kind: 'result', result: resultOf(reply, delivery.messageId, delivery.codec) };
   }
   const accepted = reply.status === SendStatus.ACCEPTED;
-  const answer = await delivery.watch.wait(accepted ? delivery.options.resultTimeout ?? DEFAULT_RESULT_TIMEOUT_MS : 0);
+  const answer = await watch.wait(accepted ? delivery.options.resultTimeout ?? DEFAULT_RESULT_TIMEOUT_MS : 0);
   if (answer) {
     return { kind: 'result', result: { status: 'done', messageId: delivery.messageId, publication: answer.data } };
   }
@@ -178,10 +208,11 @@ function sendFailureOf(thrown: unknown): CallFailure {
   return { error: new RealtimeError('UNAVAILABLE', 'the message could not be sent', { cause: thrown }), retry: false };
 }
 
-/** A larger message would make the gateway close the connection instead of refusing the message. */
-function assertFitsWebSocketMessage(request: Uint8Array): void {
-  if (request.length + COMMAND_OVERHEAD_BYTES > MAX_WEBSOCKET_MESSAGE_BYTES) {
-    throw new RealtimeError('TOO_LARGE', `the message is ${request.length} bytes; a WebSocket message holds at most ${MAX_WEBSOCKET_MESSAGE_BYTES - COMMAND_OVERHEAD_BYTES}`);
+/** A larger message would make the gateway close the connection instead of refusing the message. Its salt, made later, has a fixed size. */
+function assertFitsWebSocketMessage(engineChannel: string, messageId: string, payload: Uint8Array): void {
+  const size = encodeClientSend(engineChannel, messageId, payload, new Uint8Array(MESSAGE_SALT_BYTES)).length;
+  if (size + COMMAND_OVERHEAD_BYTES > MAX_WEBSOCKET_MESSAGE_BYTES) {
+    throw new RealtimeError('TOO_LARGE', `the message is ${size} bytes; a WebSocket message holds at most ${MAX_WEBSOCKET_MESSAGE_BYTES - COMMAND_OVERHEAD_BYTES}`);
   }
 }
 

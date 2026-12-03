@@ -25,10 +25,13 @@ const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder();
 
 /** Protobuf of a message to a channel (proto `ClientSend`): the data of the RPC method "send". */
-export function encodeClientSend(channel: string, messageId: string, data: Uint8Array): Uint8Array {
+export function encodeClientSend(channel: string, messageId: string, data: Uint8Array, salt: Uint8Array): Uint8Array {
   const fields = [lengthDelimited(1, utf8Encoder.encode(channel)), lengthDelimited(2, utf8Encoder.encode(messageId))];
   if (data.length > 0) {
     fields.push(lengthDelimited(3, data));
+  }
+  if (salt.length > 0) {
+    fields.push(lengthDelimited(4, salt));
   }
   return concat(fields);
 }
