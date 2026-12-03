@@ -2,11 +2,32 @@
 
 **Chat rooms, live cursors and small multiplayer games on a Weegloo Realtime, from the browser or Node.js.** The SDK connects with a signed-in member's token or a SpaceAccessToken, joins channels, sends messages to the channel's handler, and keeps the app's view of each channel right across reconnects.
 
+JavaScript SDK for **Weegloo Realtime**, the WebSocket channels of a [Weegloo](https://weegloo.com) Space. Each channel's handler, set on its namespace, decides what a message does and who receives what.
+
+- Connects with a ServiceLogin member's token ([`weegloo-service-user`](https://www.npmjs.com/package/weegloo-service-user)) or a SpaceAccessToken, and renews the connection token by itself.
+- Joins `Public`, `Personal` and `Token` channels; for `Token` channels it asks Weegloo for subscription tokens and shares one request across channels.
+- `send()` resolves with what the handler did, and sends again safely (same message id) after a timeout, a dropped connection or a busy channel.
+- Keeps each channel's view right across reconnects: `state` replaces, `message` adds.
+- Presence, and channels the server puts a user in (matchmaking).
+- MessagePack on the wire. ESM, CommonJS and a `<script>` build; TypeScript types included.
+
 It is a thin layer over [centrifuge-js](https://github.com/centrifugal/centrifuge-js) (the WebSocket client of the engine's gateway) that adds what Weegloo needs on top: the token exchange, subscription tokens, MessagePack payloads, message ids with safe resends, and the reconnect rule for channel state.
 
 ---
 
+## What you need
+
+- **A Realtime in your Space.** Its id is the `realtimeId` option.
+- **A namespace for each kind of channel.** A namespace is the channel name's prefix (`chat` in `chat:lobby`) and sets the channel's handler (such as the built-in `ChatRoom` or `Relay`), who may join (`Public`, `Personal` or `Token`) and presence (`Visible`, `Hidden` or `Off`).
+- **A token**, one of:
+  - a signed-in member's access token, from `weegloo-service-user` (pass `getToken`);
+  - a SpaceAccessToken (pass `token`). Anyone who opens a public page can read it, so bind it to a role that allows nothing but `Execute` on the Realtime.
+
+---
+
 ## Install
+
+### With a bundler or Node.js
 
 ```bash
 npm install weegloo-realtime
@@ -16,9 +37,25 @@ npm install weegloo-realtime
 import { WeeglooRealtime } from 'weegloo-realtime';
 ```
 
-Without a bundler (a static site on Weegloo WebHosting), serve `dist/weegloo-realtime.min.js` from the package with your site. It defines the global `WeeglooRealtime`. To pin a build, use `dist/weegloo-realtime.<hash>.min.js` with the `integrity` value from `dist/manifest.json`.
-
 Node.js 22+ works as is. On Node.js 20, pass a WebSocket: `new WeeglooRealtime({ ..., websocket: WebSocket })` with `import WebSocket from 'ws'`.
+
+### With a `<script>` tag (static sites, Weegloo WebHosting)
+
+The `<script>` build is `dist/weegloo-realtime.min.js`. It has no dependencies and defines the global `WeeglooRealtime`, the client class, with `WeeglooRealtime.RealtimeError` and `WeeglooRealtime.RealtimeChannel` on it.
+
+Load it from a CDN that serves npm packages, pinned to an exact version. Take the `integrity` value of that version from its `dist/manifest.json` (`https://cdn.jsdelivr.net/npm/weegloo-realtime@VERSION/dist/manifest.json`), so the browser refuses a file that is not the one you tested:
+
+```html
+<script
+  src="https://cdn.jsdelivr.net/npm/weegloo-realtime@VERSION/dist/weegloo-realtime.min.js"
+  integrity="INTEGRITY_FROM_MANIFEST"
+  crossorigin="anonymous"></script>
+<script>
+  const realtime = new WeeglooRealtime({ spaceId: SPACE_ID, realtimeId: REALTIME_ID, token: 'SPCAT...' });
+</script>
+```
+
+Or serve the file with your site: copy `node_modules/weegloo-realtime/dist/weegloo-realtime.min.js` into it. For a long cache, copy the content-addressed `dist/weegloo-realtime.<hash>.min.js` instead (its name is `pinned` in `dist/manifest.json`); a new build gets a new name.
 
 ---
 

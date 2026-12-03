@@ -1,6 +1,6 @@
 {
   "name": "weegloo-realtime",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Weegloo Realtime SDK for browser and Node apps - connect to a Weegloo Realtime with a member or SpaceAccessToken, join channels, send messages and follow presence.",
   "keywords": [
     "weegloo",
@@ -8,7 +8,9 @@
     "realtime",
     "websocket",
     "chat",
-    "multiplayer"
+    "multiplayer",
+    "presence",
+    "pubsub"
   ],
   "license": "MIT",
   "author": "Weegloo",
