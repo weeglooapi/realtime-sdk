@@ -93,7 +93,7 @@ document.querySelector('form').onsubmit = async (event) => {
   event.preventDefault();
   try {
     const result = await room.send({ t: input.value }); // the line shows up when it comes back as a 'message'
-    if (result.reply?.e) showError(result.reply.e); // the room refused it: 'format' | 'length' | 'banned' | 'flood'
+    if (result.reply?.e) showError(result.reply.e); // the room refused it: 'format' | 'length' | 'flood'
   } catch (error) {
     showError(error.code); // e.g. 'BUSY', 'RATE_LIMITED', 'DISCONNECTED'
   }
