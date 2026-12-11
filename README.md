@@ -233,7 +233,7 @@ Channels of one namespace with the same `accessData` share token requests (up to
 
 A subscription token lasts as long as a connection token (10 minutes), and the SDK gets a new one before it runs out. So the access Script runs again with the same `accessData` about every 10 minutes per subscription, counted in the Organization's Script executions. Write it to give the same answer for the same data: check membership rather than use up a one-time code.
 
-The channel's handler can also refuse a subscriber (`unsubscribed` code `403`, `reason` such as `forbidden`, `kicked`, `full`).
+The channel's handler can also refuse a subscriber (`unsubscribed` code `403`, `reason` such as `forbidden`, `kicked`, `full`). A channel that kept no state in the last 24 hours (a new room) is also refused with `403` when the Organization has used up its storage for channel state (`storage limit`), or when the user — for an anonymous connection, its network — opened too many new rooms in a day (`user storage limit`). Rooms that kept state still take joins.
 
 ### Sending and what comes back
 
@@ -251,11 +251,13 @@ A publication does not carry the id itself but a tag (`mid`) made from the id an
 
 A channel knows a message id again for 10 seconds after it last saw it, so the SDK sends a message again only within 9 seconds of the first sending; after that it gives up with the last error (or `accepted`).
 
-In a **tick-mode** channel, a message is `accepted` at once and processed on the next tick; what it caused comes as `message` events. A handler can tie a result to the message (the built-in `ChatRoom` and `Relay` do). Then `{ waitForResult: true }` makes `send()` wait for that publication, give it as `publication`, and send the message again when none comes in `resultTimeout` (2 s). Leave it off for handlers that answer with a state per tick: every message would be sent twice.
+In a **tick-mode** channel, a message is `accepted` at once and processed on the next tick; what it caused comes as `message` events. What a tick sends to the channel may come in one publication; the SDK gives each item as its own `message` event. A handler can tie a result to the message (the built-in `ChatRoom` and `Relay` do). Then `{ waitForResult: true }` makes `send()` wait for that publication, give it as `publication`, and send the message again when none comes in `resultTimeout` (2 s). Leave it off for handlers that answer with a state per tick: every message would be sent twice.
 
 One connection may send 50 KiB a second (bursts of 100 KiB). A message counts its data and `messageId` in whole KiB, at least one, and a `presence()` or `presenceStats()` call counts one. For input sampled on every frame, send the latest state at a fixed rate instead. Handle every `send()` promise: one rejected with nobody awaiting it is an unhandled rejection.
 
-Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY`, `RATE_LIMITED` (more than 50 KiB a second of messages on one connection), `TOO_LARGE` (`data` takes more than 64,000 bytes as MessagePack), `BAD_REQUEST` (the data nests arrays and objects more than 64 deep, or holds a value MessagePack cannot carry), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
+The Organization also has a peak bandwidth for what its connections receive. Over it, the messages of a channel with recovery come late, up to 5 seconds' worth, and beyond that the SDK recovers them by subscribing again; the messages of a channel without recovery, `join` and `leave` events and messages to chosen users are dropped; `presence()` and `presenceStats()` fail with `RATE_LIMITED`. `send()` is not refused for it.
+
+Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY`, `RATE_LIMITED` (more than 50 KiB a second of messages on one connection; for `presence()` and `presenceStats()`, also the Organization over its peak bandwidth), `TOO_LARGE` (`data` takes more than 64,000 bytes as MessagePack), `BAD_REQUEST` (the data nests arrays and objects more than 64 deep, or holds a value MessagePack cannot carry), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
 
 ### Channels the server puts you in
 
@@ -296,7 +298,7 @@ While a namespace is being replaced, or while a channel cannot take a join for a
 | `code` | Why |
 |---|---|
 | `0` | `disconnect()` |
-| `1` | Connecting cannot work: the Weegloo token was refused (`error.code`: `UNAUTHORIZED`, `FORBIDDEN` — no permission, the Organization's Realtime is suspended or over its monthly messages — or `NOT_FOUND`), or the setup is wrong (`BAD_REQUEST`, such as no WebSocket on Node.js 20) |
+| `1` | Connecting cannot work: the Weegloo token was refused (`error.code`: `UNAUTHORIZED`, `FORBIDDEN` — no permission, the Organization's Realtime is suspended or over its monthly data transfer — or `NOT_FOUND`), or the setup is wrong (`BAD_REQUEST`, such as no WebSocket on Node.js 20) |
 | `3` | The gateway closed the connection over a WebSocket message longer than it takes (64 KiB). The client keeps every message within that, so the gateway takes less than this version of the client expects |
 | `3500` | The gateway refused the connection token |
 | `3503` | The Realtime was turned off or deleted, or the Organization was suspended |
