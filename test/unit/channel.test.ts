@@ -295,6 +295,53 @@ describe('RealtimeChannel — events', () => {
     ]);
   });
 
+  it('gives the messages of a tick batch in order at the batch offset, each answering the send it answers', async () => {
+    const { host, rpc } = hostWith({ status: 1 });
+    const channel = serverChannel(host);
+    channel.handleSubscribed(joined);
+    const sending = channel.send('hi', { messageId: 'm1', waitForResult: true });
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledTimes(1));
+    const events = record(channel);
+
+    channel.handlePublication({ data: encode([[resultTagsOf(rpc)[0]!, encode('hi')], [null, encode({ x: 1 })]]), offset: 7, tags: { batch: '1' } });
+
+    expect(events).toEqual([
+      ['message', 'hi', { channel: 'chat:room', offset: 7, messageId: 'm1' }],
+      ['message', { x: 1 }, { channel: 'chat:room', offset: 7 }],
+    ]);
+    await expect(sending).resolves.toEqual({ status: 'done', messageId: 'm1', publication: 'hi' });
+  });
+
+  it('drops only the messages of a tick batch it cannot read', () => {
+    const channel = serverChannel(hostWith().host);
+    channel.handleSubscribed(joined);
+    const events = record(channel);
+
+    channel.handlePublication({ data: encode([[null, new Uint8Array([0xc1])], ['only one'], [null, encode('b')]]), offset: 3, tags: { batch: '1' } });
+    channel.handlePublication({ data: encode('not a batch'), offset: 4, tags: { batch: '1' } });
+
+    expect(events.map(([event, data]) => (event === 'error' ? (data as RealtimeError).code : data))).toEqual([
+      'DECODE_FAILED',
+      'DECODE_FAILED',
+      'b',
+      'DECODE_FAILED',
+    ]);
+  });
+
+  it('stops giving a tick batch once a listener unsubscribed', () => {
+    const channel = clientChannel(hostWith().host);
+    channel.handleSubscribed(joined);
+    const messages: unknown[] = [];
+    channel.on('message', (data) => {
+      messages.push(data);
+      channel.unsubscribe();
+    });
+
+    channel.handlePublication({ data: encode([[null, encode('a')], [null, encode('b')]]), offset: 3, tags: { batch: '1' } });
+
+    expect(messages).toEqual(['a']);
+  });
+
   it('names a message while it is being sent, and the latest 1,000 it sent once their sending ended', async () => {
     const { host, rpc } = hostWith({ status: 2 });
     const channel = serverChannel(host);

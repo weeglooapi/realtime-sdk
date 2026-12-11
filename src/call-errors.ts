@@ -50,7 +50,7 @@ export function callFailureOf(error: CallError, call: string): CallFailure {
     case SERVER_BAD_REQUEST:
       return fail('BAD_REQUEST', `the gateway could not read the ${call}`, false);
     case SERVER_TOO_MANY_REQUESTS:
-      return fail('RATE_LIMITED', 'the connection made calls faster than it may', false, true);
+      return fail('RATE_LIMITED', 'the connection made calls faster than it may, or the app is sending more than its bandwidth', false, true);
     default:
       return fail('UNAVAILABLE', `the ${call} failed (${error.code})`, error.temporary === true);
   }

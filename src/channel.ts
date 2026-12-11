@@ -154,6 +154,8 @@ const RESYNC_TIMEOUT_MS = 10000;
 const TRANSPORT_CLOSED_CODE = 1;
 /** The publication tag that holds the result tag of the message the publication answers. */
 const RESULT_TAG = 'mid';
+/** The publication tag that marks the data as the messages one tick of the channel batched, each [result tag or nil, data]. */
+const BATCH_TAG = 'batch';
 /** How many sent messages a channel still names by their result tags once their sending ended. */
 const REMEMBERED_SENT_MESSAGES = 1000;
 /** centrifuge-js reports these itself with the token error as a string; the SDK reports the error with its details instead. */
@@ -309,12 +311,11 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     if (context.offset !== undefined) {
       this.streamOffset = context.offset;
     }
-    const resultTag = context.tags?.[RESULT_TAG] || undefined;
-    const messageContext = messageContextOf(this.name, context.offset, this.sentMessageIdOf(resultTag));
-    this.emitDecoded(context.data, (data) => {
-      this.answerResult(resultTag, data);
-      this.emit('message', data, messageContext);
-    });
+    if (context.tags?.[BATCH_TAG]) {
+      this.emitDecoded(context.data, (batch) => this.deliverBatch(batch, context.offset));
+      return;
+    }
+    this.deliverMessage(context.data, context.offset, context.tags?.[RESULT_TAG] || undefined);
   }
 
   /** @internal */
@@ -554,6 +555,33 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     return centrifuge;
   }
 
+  /** Gives the messages of a tick's batch in order, all at the batch's offset, dropping with an error each one it cannot read. */
+  private deliverBatch(batch: unknown, offset: number | undefined): void {
+    if (!Array.isArray(batch)) {
+      this.emit('error', new RealtimeError('DECODE_FAILED', 'a batch from the channel is not a list of messages'));
+      return;
+    }
+    for (const entry of batch) {
+      if (this.currentStatus === 'unsubscribed') {
+        return;
+      }
+      if (!isBatchEntry(entry)) {
+        this.emit('error', new RealtimeError('DECODE_FAILED', 'a message in a batch from the channel is not [result tag, data]'));
+        continue;
+      }
+      this.deliverMessage(entry[1], offset, entry[0] || undefined);
+    }
+  }
+
+  /** Gives a message, answering the send of this client it answers by its result tag. */
+  private deliverMessage(bytes: Uint8Array | undefined, offset: number | undefined, resultTag: string | undefined): void {
+    const messageContext = messageContextOf(this.name, offset, this.sentMessageIdOf(resultTag));
+    this.emitDecoded(bytes, (data) => {
+      this.answerResult(resultTag, data);
+      this.emit('message', data, messageContext);
+    });
+  }
+
   private emitDecoded(bytes: Uint8Array | undefined, deliver: (data: unknown) => void): void {
     let data: unknown;
     try {
@@ -564,6 +592,11 @@ export class RealtimeChannel extends Emitter<ChannelEvents> {
     }
     deliver(data);
   }
+}
+
+/** Whether an entry of a batch is [result tag or nil, data]. */
+function isBatchEntry(entry: unknown): entry is [string | null, Uint8Array] {
+  return Array.isArray(entry) && entry.length === 2 && (entry[0] === null || typeof entry[0] === 'string') && entry[1] instanceof Uint8Array;
 }
 
 function memberOf(info: ClientInfo): Member {

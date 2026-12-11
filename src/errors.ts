@@ -24,7 +24,7 @@ export type RealtimeErrorCode =
   | 'REJECTED'
   /** The message is larger than the Organization allows. */
   | 'TOO_LARGE'
-  /** The connection sent faster than it may. */
+  /** The connection sent faster than it may, or the app is sending more than its bandwidth. */
   | 'RATE_LIMITED'
   /** No answer came in time. */
   | 'TIMEOUT'
