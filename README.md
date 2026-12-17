@@ -257,7 +257,7 @@ One connection may send 50 KiB a second (bursts of 100 KiB). A message counts it
 
 The Organization also has a peak bandwidth for what its connections receive. Over it, the messages of a channel with recovery come late, up to 5 seconds' worth, and beyond that the SDK recovers them by subscribing again; the messages of a channel without recovery, `join` and `leave` events and messages to chosen users are dropped; `presence()` and `presenceStats()` fail with `RATE_LIMITED`. `send()` is not refused for it.
 
-Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY`, `RATE_LIMITED` (more than 50 KiB a second of messages on one connection; for `presence()` and `presenceStats()`, also the Organization over its peak bandwidth), `TOO_LARGE` (`data` takes more than 64,000 bytes as MessagePack), `BAD_REQUEST` (the data nests arrays and objects more than 64 deep, or holds a value MessagePack cannot carry), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
+Failures reject with a `RealtimeError`: `REJECTED` (the handler refused, see `error.reason`), `BUSY` (the channel stayed busy through the resends — such as when it takes as many messages a second as its namespace allows, or when the Organization is over what its plan gives the channel's server for the moment: the processing of its handlers, or the messages they may send a second), `RATE_LIMITED` (more than 50 KiB a second of messages on one connection; for `presence()` and `presenceStats()`, also the Organization over its peak bandwidth), `TOO_LARGE` (`data` takes more than 64,000 bytes as MessagePack), `BAD_REQUEST` (the data nests arrays and objects more than 64 deep, or holds a value MessagePack cannot carry), `NOT_SUBSCRIBED`, `TIMEOUT`, `DISCONNECTED`.
 
 ### Channels the server puts you in
 
@@ -289,7 +289,7 @@ realtime.on('serverSubscribed', (match) => {
 
 A `subscribing` event with code `2500` is a resync, not an end: the server takes the connection out of the channel and puts it back in at once, which it does when it cannot vouch that the connection got every message in order — after the channel's server restarted, for example. The channel object, its listeners and its state stay. After `subscribing` comes `subscribed`: with `recovered: true` and no `state` when the new subscription picks up where the channel was, or after a `state` with the new join data (replace) when it does not. The messages that came with the subscription follow as `message` events, in order. A client-side channel subscribes again by itself; a server-side channel waits for the server and ends with `2500` only when the server does not put the connection back within 10 seconds.
 
-While a namespace is being replaced, or while a channel cannot take a join for a moment (it is moving to another server, or the store that keeps its state does not answer), joining fails for a moment: the channel reports an `error` (`UNAVAILABLE`, `reason` `namespace changed` or `busy`) and the SDK subscribes again by itself.
+While a namespace is being replaced, or while a channel cannot take a join for a moment (it is moving to another server, the store that keeps its state does not answer, or the Organization is over its budget on that server, as for `BUSY`), joining fails for a moment: the channel reports an `error` (`UNAVAILABLE`, `reason` `namespace changed` or `busy`) and the SDK subscribes again by itself.
 
 ### Connection
 
